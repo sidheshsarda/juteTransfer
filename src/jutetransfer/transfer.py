@@ -1053,6 +1053,40 @@ def _format_document_no(
     return "/".join(parts)
 
 
+# The ERP prints a sales invoice dated on or after this day with the short number, <co>[/<branch>]/<yyyy>/<n>
+# (ACPL/2627/30), and the older ones as <co>[/<branch>]/SI/<yy-yy>/<n> (ACPL/SI/26-27/30): GST allows an
+# invoice number 16 characters (ERP TKT-000378, owner ruling 2026-12-01: 1 Nov 2026, all companies). Must stay
+# equal to vowerp3be src/sales/invoiceNumber.py SALES_INVOICE_SHORT_NO_FROM -- the ERP builds the number from
+# sales_invoice.invoice_no every time it shows it, this app stores the same text in jute_mr.invoice_no.
+# First of a month on purpose: edit mode moves a date only inside its month, so an edit never changes shape.
+SALES_INVOICE_SHORT_NO_FROM = date(2026, 11, 1)
+
+
+def _format_sales_invoice_no(
+    invoice_no: Optional[int],
+    co_prefix: Optional[str],
+    branch_prefix: Optional[str],
+    invoice_date: date,
+) -> str:
+    """The seller invoice's number as the ERP prints it, for jute_mr.invoice_no.
+
+    'ACPL/2627/30' from SALES_INVOICE_SHORT_NO_FROM, 'ACPL/SI/26-27/30' before it; empty prefix parts are
+    dropped. Returns "" when invoice_no is None or 0.
+    """
+    if not invoice_no:
+        return ""
+    on = invoice_date.date() if isinstance(invoice_date, datetime) else invoice_date
+    if on < SALES_INVOICE_SHORT_NO_FROM:
+        return _format_document_no(invoice_no, co_prefix, branch_prefix, on, document_type="SI")
+    parts: list[str] = []
+    if co_prefix:
+        parts.append(co_prefix)
+    if branch_prefix:
+        parts.append(branch_prefix)
+    parts.extend([_format_financial_year(on).replace("-", ""), str(invoice_no)])
+    return "/".join(parts)
+
+
 def _get_next_invoice_no(conn, branch_id: int, invoice_date: date) -> int:
     """Next sequential invoice_no for a branch within the FY of invoice_date.
 
@@ -1136,7 +1170,8 @@ def _create_sales_invoice(conn, seller_step: TransferStep,
     Returns dict with keys:
         invoice_id (int): Newly created sales_invoice.invoice_id
         invoice_no (int): Sequential invoice number for the seller's branch in the FY
-        invoice_no_formatted (str): '<co>/<branch>/SI/<FY>/<n>' for jute_mr.invoice_no
+        invoice_no_formatted (str): the printed number for jute_mr.invoice_no
+            ('<co>/<branch>/<yyyy>/<n>'; '<co>/<branch>/SI/<FY>/<n>' before 1 Nov 2026)
         invoice_date (date): Invoice date (= seller_step.mr_date)
         invoice_amount (float): Header invoice amount
         challan_date (date): Challan date (= seller_step.mr_date)
@@ -1146,8 +1181,8 @@ def _create_sales_invoice(conn, seller_step: TransferStep,
     challan_no = _get_next_challan_no(conn, seller_step.branch_id, seller_step.mr_date)
 
     co_prefix, branch_prefix = _get_seller_prefixes(conn, seller_step.branch_id)
-    invoice_no_formatted = _format_document_no(
-        invoice_no, co_prefix, branch_prefix, seller_step.mr_date, document_type="SI",
+    invoice_no_formatted = _format_sales_invoice_no(
+        invoice_no, co_prefix, branch_prefix, seller_step.mr_date,
     )
 
     # Price the seller's lines (id order) with precise decimal arithmetic
