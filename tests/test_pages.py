@@ -99,6 +99,13 @@ class Recorder:
         self.delete_result = {"deleted_mr_ids": [], "deleted_pos": [], "reverted": False}
         self.save_raises = None
         self.month_raises = None
+        self.resets, self.reset_plan, self.reset_note = [], None, None
+        self.reset_result = {"old_mr_no": 243, "old_bill_pass_no": None,
+                             "cleared": ["MR No. 243"], "deleted_pos": []}
+
+    def reset(self, *args, **kw):
+        self.resets.append((args, kw))
+        return self.reset_result
 
     def save(self, **kw):
         step = kw.pop("step")
@@ -125,12 +132,12 @@ class Recorder:
 @pytest.fixture
 def chain(monkeypatch):
     rec = Recorder()
-    month_frame = _month_rows()
+    rec.month_frame = _month_rows()
 
     def load_month(year, month, company_id=None, branch_id=None):
         if rec.month_raises:
             raise rec.month_raises
-        return month_frame.copy()
+        return rec.month_frame.copy()
 
     monkeypatch.setattr(chain_page, "get_companies", lambda: dict(COMPANIES))
     monkeypatch.setattr(chain_page, "get_branches_by_company",
@@ -150,6 +157,9 @@ def chain(monkeypatch):
     monkeypatch.setattr(po_queries, "clear_tracker_cache", lambda: None)
     monkeypatch.setattr(chain_page, "save_transfer_step", rec.save)
     monkeypatch.setattr(chain_page, "delete_chain_from_step", rec.delete)
+    monkeypatch.setattr(chain_page, "plan_fresh_entry_reset", lambda mr: rec.reset_plan)
+    monkeypatch.setattr(chain_page, "reset_root_as_fresh", rec.reset)
+    monkeypatch.setattr(chain_page, "get_last_fresh_reset", lambda mr: rec.reset_note)
     chain_page._company_branch_map.clear()
     return rec
 
@@ -161,6 +171,7 @@ def _chain_script():
     import streamlit as st
     from src.jutetransfer.pages import new_transfer_chain as p
     st.session_state.setdefault("user_id", 1)
+    st.session_state.setdefault("role", "admin")
     p.transfer_chain_page()
     pick = st.session_state.get("_pick")
     if pick is not None:
@@ -466,7 +477,95 @@ def test_a_database_error_during_reload_shows_a_message_and_nothing_else(chain):
     assert not _texts(at, "error")
 
 
+# --- MR date order: the refusal names the rule; only an admin gets the override box ----------------
+
+def test_an_out_of_order_date_is_refused_in_words_and_an_admin_can_override(chain):
+    from src.jutetransfer.transfer import MrDateOrderError
+    at = _start(A_ROOT)
+    _open_step_2(at, A_ROOT)
+    chain.save_raises = MrDateOrderError("The earliest date allowed is 05-09-2026.")
+    at.button(key=f"save_{A_ROOT}_1").click()
+    _run(at)
+    assert chain.saves[-1]["date_override_reason"] is None
+    (error,) = [e.value for e in at.error]
+    assert "earliest date allowed is 05-09-2026" in error and "Date override (admin)" in error
+
+    chain.save_raises = None
+    at.text_input(key=f"dateovr_{A_ROOT}_1").set_value("lorry keyed late")
+    _run(at)
+    at.button(key=f"save_{A_ROOT}_1").click()
+    _run(at)
+    assert chain.saves[-1]["date_override_reason"] == "lorry keyed late"
+
+
+def test_a_plain_user_gets_no_override_box(chain):
+    at = AppTest.from_function(_chain_script, default_timeout=60)
+    at.session_state["_pick"] = A_ROOT
+    at.session_state["role"] = "user"
+    _run(at)
+    _open_step_2(at, A_ROOT)
+    assert f"dateovr_{A_ROOT}_1" not in [w.key for w in at.text_input]
+    at.button(key=f"save_{A_ROOT}_1").click()
+    _run(at)
+    assert chain.saves[-1]["date_override_reason"] is None
+
+
+# --- A new step starts on the previous transfer's date, not on today -------------------------------
+
+def test_a_new_step_opens_on_the_previous_transfers_date(chain):
+    from src.jutetransfer.jute_mr_chain_helpers import as_date
+    at = _start(A_ROOT)
+    previous = as_date(_steps(at, A_ROOT)[0]["mr_date"])
+    assert previous is not None and previous != date.today()
+    assert as_date(_steps(at, A_ROOT)[1]["mr_date"]) == previous
+    _open_step_2(at, A_ROOT)
+    assert at.date_input(key=f"date_{A_ROOT}_1").value == previous
+
+
+# --- Edit mode: a saved step is changed in place, by an admin, with a reason ----------------------
+
+def test_an_admin_edits_a_saved_steps_date_in_place(chain, monkeypatch):
+    calls = []
+
+    def edit(root, step_mr, **kw):
+        calls.append((root, step_mr, kw))
+        return {"mr_date": [None, kw["new_date"]]}
+    monkeypatch.setattr(chain_page, "edit_chain_step", edit)
+    at = _start(A_ROOT)
+    assert at.button(key=f"editsave_{A_ROOT}_0").disabled             # nothing changed yet
+    old = at.date_input(key=f"editdate_{A_ROOT}_0").value
+    new = old.replace(day=2 if old.day != 2 else 3)
+    at.date_input(key=f"editdate_{A_ROOT}_0").set_value(new)
+    at.text_input(key=f"editwhy_{A_ROOT}_0").set_value("keyed on the wrong day")
+    _run(at)
+    at.button(key=f"editsave_{A_ROOT}_0").click()
+    _run(at)
+    ((root, step_mr, kw),) = calls
+    assert (root, step_mr) == (A_ROOT, A_HOP)
+    assert kw["new_date"] == new and kw["new_warehouse_id"] is None
+    assert kw["reason"] == "keyed on the wrong day" and kw["allow_out_of_order"] is False
+    assert not chain.saves and not chain.deletes
+
+
+def test_a_plain_user_gets_no_edit_box(chain):
+    at = AppTest.from_function(_chain_script, default_timeout=60)
+    at.session_state["_pick"] = A_ROOT
+    at.session_state["role"] = "user"
+    _run(at)
+    assert f"editsave_{A_ROOT}_0" not in [w.key for w in at.button]
+
+
 # --- P9: deleting saved steps takes a confirming tick --------------------------------------------
+
+def test_a_plain_user_is_not_offered_delete_on_a_saved_step(chain):
+    at = AppTest.from_function(_chain_script, default_timeout=60)
+    at.session_state["_pick"] = A_ROOT
+    at.session_state["role"] = "user"
+    _run(at)
+    keys = [w.key for w in list(at.button) + list(at.checkbox)]
+    assert f"delete_saved_{A_ROOT}_0" not in keys
+    assert f"confirm_delete_{A_ROOT}_0" not in keys
+
 
 def test_delete_from_step_needs_the_tick_and_names_what_goes(chain):
     at = _start(A_ROOT)
@@ -582,3 +681,86 @@ def test_the_filters_survive_a_visit_to_another_page(chain):
     _run(at)
     assert at.selectbox(key="company_select").value == "Jagrati Trade Services Pvt. Ltd."
     assert at.selectbox(key="month_select").value == 8
+
+
+# --- TKT-000439: a Pending lorry with a leftover MR No. -----------------------------------------
+
+STALE_PLAN = {"markers": [("branch_mr_no", "MR No. 243 (left by an earlier approval — VoWERP's "
+                           "Reopen keeps it)")],
+              "blockers": [], "old_mr_no": 243, "old_bill_pass_no": None, "has_chain": False}
+
+
+def _make_stale(chain, root=A_ROOT, mr_no=243):
+    """`root` as VoWERP's approve -> Reopen -> Pending leaves it; no chain."""
+    frame = chain.month_frame
+    frame.loc[frame["jute_mr_id"] == root, "EJM MR No."] = mr_no
+    backup = dict(CHAINS)
+    CHAINS.pop(root, None)
+    chain.reset_plan = STALE_PLAN
+    return backup
+
+
+@pytest.fixture
+def stale(chain):
+    backup = _make_stale(chain)
+    yield chain
+    CHAINS.clear()
+    CHAINS.update(backup)
+
+
+def test_a_leftover_mr_no_shows_the_reset_panel_not_an_empty_chain(stale):
+    at = _start(A_ROOT)
+    warning = " ".join(_texts(at, "warning"))
+    assert "no chain can start" in warning and "MR No. 243" in warning
+    assert _steps(at, A_ROOT) == []                         # no step to type into before the reset
+    button = at.button(key=f"reset_btn_{A_ROOT}")
+    assert button.disabled                                  # needs a reason and the tick
+    assert "old MR No. 243" in at.checkbox(key=f"reset_ok_{A_ROOT}").label
+
+
+def test_reset_needs_reason_and_tick_then_posts_the_confirmed_markers(stale):
+    at = _start(A_ROOT)
+    at.text_input(key=f"reset_why_{A_ROOT}").input("approved by mistake")
+    _run(at)
+    assert at.button(key=f"reset_btn_{A_ROOT}").disabled
+    at.checkbox(key=f"reset_ok_{A_ROOT}").check()
+    _run(at)
+    at.button(key=f"reset_btn_{A_ROOT}").click()
+    _run(at)
+    assert stale.resets == [((A_ROOT, 1, "approved by mistake"),
+                             {"expected_markers": ["branch_mr_no"]})]
+    success = " ".join(_texts(at, "success"))
+    assert "Reset as fresh entry" in success and "old MR No. 243" in success
+
+
+def test_a_plain_user_sees_the_markers_but_no_reset(stale):
+    at = AppTest.from_function(_chain_script, default_timeout=60)
+    at.session_state["role"] = "user"
+    at.session_state["_pick"] = A_ROOT
+    _run(at)
+    assert "MR No. 243" in " ".join(_texts(at, "warning"))
+    assert not [b for b in at.button if b.key == f"reset_btn_{A_ROOT}"]
+    assert any("admin" in t for t in _texts(at, "info"))
+
+
+def test_a_blocker_is_shown_and_no_reset_offered(stale):
+    stale.reset_plan = {**STALE_PLAN, "blockers": ["Posted to accounting (voucher PUR-1)."]}
+    at = _start(A_ROOT)
+    assert "Posted to accounting (voucher PUR-1)." in _texts(at, "error")
+    assert not [b for b in at.button if b.key == f"reset_btn_{A_ROOT}"]
+
+
+def test_the_finalized_chain_still_reads_finalized(chain):
+    at = _start(C_ROOT)
+    assert [s.get("saved_mr_id") for s in _steps(at, C_ROOT)] == [C_HOP, C_ROOT]
+    assert not [b for b in at.button if b.key == f"reset_btn_{C_ROOT}"]
+
+
+def test_after_a_reset_the_old_mr_no_is_shown_on_the_lorry(chain):
+    from datetime import datetime
+    chain.reset_note = {"detail": {"old": {"branch_mr_no": 243, "bill_pass_no": None}},
+                        "reason": "approved by mistake",
+                        "created_date_time": datetime(2026, 12, 13, 10, 0)}
+    at = _start(A_ROOT)
+    note = " ".join(_texts(at, "caption"))
+    assert "Reset as fresh entry on 13-12-2026: earlier MR No. 243 cleared" in note

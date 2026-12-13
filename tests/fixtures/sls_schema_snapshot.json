@@ -3244,6 +3244,470 @@
     "key": "",
     "extra": ""
    }
+  ],
+  "jt_change_log": [
+   {
+    "column": "log_id",
+    "type": "bigint",
+    "nullable": false,
+    "default": null,
+    "key": "PRI",
+    "extra": "auto_increment"
+   },
+   {
+    "column": "action",
+    "type": "varchar(40)",
+    "nullable": false,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "jute_mr_id",
+    "type": "bigint",
+    "nullable": true,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "branch_id",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "detail",
+    "type": "text",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "reason",
+    "type": "varchar(500)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "user_id",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "created_date_time",
+    "type": "datetime",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   }
+  ],
+  "jt_user_access": [
+   {
+    "column": "user_id",
+    "type": "int",
+    "nullable": false,
+    "default": null,
+    "key": "PRI",
+    "extra": ""
+   },
+   {
+    "column": "role",
+    "type": "varchar(10)",
+    "nullable": false,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "active",
+    "type": "tinyint(1)",
+    "nullable": false,
+    "default": "1",
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "updated_by",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "updated_date_time",
+    "type": "datetime",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   }
+  ],
+  "jt_freed_no": [
+   {
+    "column": "freed_id",
+    "type": "bigint",
+    "nullable": false,
+    "default": null,
+    "key": "PRI",
+    "extra": "auto_increment"
+   },
+   {
+    "column": "series",
+    "type": "varchar(10)",
+    "nullable": false,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "branch_id",
+    "type": "int",
+    "nullable": false,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "fy_start_year",
+    "type": "int",
+    "nullable": false,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "doc_no",
+    "type": "bigint",
+    "nullable": false,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "doc_date",
+    "type": "date",
+    "nullable": false,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "freed_from_id",
+    "type": "bigint",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "freed_by",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "freed_date_time",
+    "type": "datetime",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "closed_date_time",
+    "type": "datetime",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "closed_note",
+    "type": "varchar(40)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   }
+  ],
+  "acc_voucher": [
+   {
+    "column": "acc_voucher_id",
+    "type": "bigint",
+    "nullable": false,
+    "default": null,
+    "key": "PRI",
+    "extra": "auto_increment"
+   },
+   {
+    "column": "co_id",
+    "type": "int",
+    "nullable": false,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "branch_id",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "acc_voucher_type_id",
+    "type": "int",
+    "nullable": false,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "acc_financial_year_id",
+    "type": "int",
+    "nullable": false,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "voucher_no",
+    "type": "varchar(30)",
+    "nullable": true,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "voucher_date",
+    "type": "date",
+    "nullable": false,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "party_id",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "ref_no",
+    "type": "varchar(50)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "ref_date",
+    "type": "date",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "narration",
+    "type": "varchar(500)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "total_amount",
+    "type": "decimal(15,2)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "source_doc_type",
+    "type": "varchar(30)",
+    "nullable": true,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "source_doc_id",
+    "type": "bigint",
+    "nullable": true,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "is_auto_posted",
+    "type": "int",
+    "nullable": true,
+    "default": "0",
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "is_reversed",
+    "type": "int",
+    "nullable": true,
+    "default": "0",
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "reversed_by_voucher_id",
+    "type": "bigint",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "reversal_of_voucher_id",
+    "type": "bigint",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "status_id",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "MUL",
+    "extra": ""
+   },
+   {
+    "column": "approval_level",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "place_of_supply_state_code",
+    "type": "varchar(5)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "branch_gstin",
+    "type": "varchar(20)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "party_gstin",
+    "type": "varchar(20)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "currency_id",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "exchange_rate",
+    "type": "decimal(12,6)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "approved_by",
+    "type": "int",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "approved_date_time",
+    "type": "datetime",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "active",
+    "type": "int",
+    "nullable": false,
+    "default": "1",
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "updated_by",
+    "type": "int",
+    "nullable": false,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "updated_date_time",
+    "type": "datetime",
+    "nullable": false,
+    "default": "CURRENT_TIMESTAMP",
+    "key": "",
+    "extra": "DEFAULT_GENERATED"
+   },
+   {
+    "column": "pay_mode",
+    "type": "varchar(10)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "instrument_no",
+    "type": "varchar(50)",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   },
+   {
+    "column": "instrument_date",
+    "type": "date",
+    "nullable": true,
+    "default": null,
+    "key": "",
+    "extra": ""
+   }
   ]
  }
 }

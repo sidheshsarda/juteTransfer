@@ -181,7 +181,10 @@ def get_jute_mr_with_line_items(
             DATE(mr.invoice_date) AS `Invoice Date`,
             mr.status_id AS `status_id_raw`,
             CASE mr.status_id
-                WHEN 21 THEN 'Draft' WHEN 1 THEN 'Open' WHEN 13 THEN 'Pending (Transfer)'
+                WHEN 21 THEN 'Draft' WHEN 1 THEN 'Open'
+                WHEN 13 THEN (CASE WHEN mr.branch_mr_no IS NULL AND mr.bill_pass_no IS NULL
+                                   THEN 'Pending (Transfer)'
+                                   ELSE 'Pending (Transfer) - reset needed' END)
                 WHEN 20 THEN 'Pending Approval' WHEN 17 THEN 'Pending Approval'
                 WHEN 3 THEN 'Approved' WHEN 4 THEN 'Rejected' WHEN 6 THEN 'Cancelled' WHEN 48 THEN 'Returned'
                 ELSE CONCAT('Status-', mr.status_id)
@@ -201,7 +204,10 @@ def get_jute_mr_with_line_items(
             mr.tds_amount AS mr_tds_amount,
             mr.roundoff AS mr_roundoff,
             mr.net_total AS mr_net_total,
-            mr.invoice_amount AS mr_invoice_amount
+            mr.invoice_amount AS mr_invoice_amount,
+            -- markers of an earlier ERP approval on a Pending root (TKT-000439)
+            mr.bill_pass_no AS mr_bill_pass_no,
+            mr.bill_pass_complete AS mr_bill_pass_complete
         FROM jute_mr mr
         INNER JOIN branch_mst bm ON mr.branch_id = bm.branch_id
         INNER JOIN jute_mr_li li ON mr.jute_mr_id = li.jute_mr_id
@@ -229,6 +235,28 @@ def get_jute_mr_with_line_items(
     query += " ORDER BY mr.jute_gate_entry_date DESC, mr.jute_gate_entry_no"
 
     return DatabaseConnection.execute_query(query, params)
+
+
+def get_last_fresh_reset(jute_mr_id: int) -> Optional[dict]:
+    """The latest 'Reset as fresh entry' of an MR from jt_change_log
+    (detail decoded; keys detail / reason / created_date_time), or None --
+    also when the log table does not exist."""
+    import json
+    try:
+        df = DatabaseConnection.execute_query(
+            """SELECT detail, reason, created_date_time FROM jt_change_log
+               WHERE jute_mr_id = :id AND action = 'reset-fresh-entry'
+               ORDER BY log_id DESC LIMIT 1""", {"id": int(jute_mr_id)})
+    except Exception:
+        return None
+    if df is None or df.empty:
+        return None
+    row = df.iloc[0].to_dict()
+    try:
+        row["detail"] = json.loads(row.get("detail") or "{}")
+    except (TypeError, ValueError):
+        row["detail"] = {}
+    return row
 
 
 # A jute_mr_li row that is stock in the ERP's eyes (vw_jute_stock_outstanding,

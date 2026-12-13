@@ -12,11 +12,12 @@ from typing import Optional
 
 from sqlalchemy import text
 
-from . import po_ops
+from . import access, audit, freed, po_ops
 from .database import DatabaseConnection, delete_by_ids, named_locks, select_ids
 from .jute_mr_chain_helpers import (
     _calculate_line_item_amount, _reconstruct_chain, hop_rate,
-    is_root_eligible_for_new_chain, step_multiplier,
+    fresh_entry_plan, is_chain_finalized, is_root_eligible_for_new_chain, mr_date_problem,
+    received_date_problem, step_multiplier,
 )
 from .lot_helpers import production_rate
 from .queries import get_source_mr_full, _get_financial_year_bounds
@@ -639,7 +640,11 @@ def _get_next_gate_entry_no(conn, branch_id: int, mr_date: date = None) -> int:
     FY window is derived from mr_date (the date being stamped on the row),
     so back-dated or forward-dated entries are numbered within their own FY.
     mr_date=None keeps today's behavior (matches _get_financial_year_bounds).
+    A freed number whose date fits is handed out first (freed.take).
     """
+    slot = freed.take(conn, "gate", branch_id, mr_date) if mr_date else None
+    if slot:
+        return slot
     fy_start, fy_end = _get_financial_year_bounds(mr_date)
     result = conn.execute(
         text("""SELECT COALESCE(MAX(jute_gate_entry_no), 0) AS max_no
@@ -657,7 +662,11 @@ def _get_next_mr_number_in_txn(conn, branch_id: int, mr_date: date) -> int:
 
     FY window is derived from mr_date (the date of the MR being inserted), so
     back-dated or forward-dated entries are numbered within their own FY.
+    A freed number whose date fits is handed out first (freed.take).
     """
+    slot = freed.take(conn, "mr", branch_id, mr_date)
+    if slot:
+        return slot
     fy_start, fy_end = _get_financial_year_bounds(mr_date)
     result = conn.execute(
         text("""SELECT COALESCE(MAX(branch_mr_no), 0) AS max_no
@@ -670,13 +679,85 @@ def _get_next_mr_number_in_txn(conn, branch_id: int, mr_date: date) -> int:
     return int(result.scalar() or 0) + 1
 
 
+# MR date order (owner rule 2026-11-17). MRs that hold a number in a branch's
+# series: any with branch_mr_no, the ERP's own approvals included, except
+# Rejected (4), Cancelled (6), Drafted (21) and Returned (48).
+MR_DATE_EXCLUDED_STATUSES = (4, 6, 21, 48)
+
+
+class ChainDateError(ValueError):
+    """The MR date is before the date of where the lorry came from."""
+
+
+def came_from_date(source_mr: dict, is_first_step: bool):
+    """The date a step may not go before: the previous transfer's MR date, or
+    for the first transfer the lorry's gate entry date."""
+    if is_first_step:
+        return source_mr.get("jute_gate_entry_date") or source_mr.get("jute_mr_date")
+    return source_mr.get("jute_mr_date") or source_mr.get("jute_gate_entry_date")
+
+
+class MrDateOrderError(ValueError):
+    """The MR date breaks the date-order rule (and was not overridden)."""
+
+
+def latest_mr_date(conn, branch_id: int, mr_date: date):
+    """(date, branch_mr_no) of the newest numbered MR of the branch in
+    mr_date's financial year, or (None, None)."""
+    fy_start, fy_end = _get_financial_year_bounds(mr_date)
+    row = conn.execute(
+        text(f"""SELECT jute_mr_date, branch_mr_no
+                FROM jute_mr
+                WHERE branch_id = :bid
+                AND branch_mr_no IS NOT NULL
+                AND jute_mr_date BETWEEN :fy_start AND :fy_end
+                AND COALESCE(status_id, 0) NOT IN ({", ".join(map(str, MR_DATE_EXCLUDED_STATUSES))})
+                ORDER BY jute_mr_date DESC, branch_mr_no DESC
+                LIMIT 1"""),
+        {"bid": branch_id, "fy_start": fy_start.strftime("%Y-%m-%d"),
+         "fy_end": fy_end.strftime("%Y-%m-%d")},
+    ).fetchone()
+    if not row or row[0] is None:
+        return None, None
+    latest = row[0].date() if isinstance(row[0], datetime) else row[0]
+    return latest, row[1]
+
+
+def enforce_mr_date(conn, branch_id: int, mr_date: date, updated_by: int,
+                    override_reason: Optional[str] = None,
+                    ref_mr_id: Optional[int] = None) -> None:
+    """Refuse an MR date that breaks the date-order rule, inside the save's
+    transaction and under its lock, just before the number is taken. With
+    `override_reason` (the caller has already checked the user is an admin)
+    the save goes through and the exception is written to the change log."""
+    mr_date = mr_date.date() if isinstance(mr_date, datetime) else mr_date
+    latest, latest_no = latest_mr_date(conn, branch_id, mr_date)
+    if mr_date <= date.today() and freed.take(conn, "mr", branch_id, mr_date, peek=True):
+        # A freed MR number is waiting whose neighbours' dates enclose this
+        # date: the save takes that number, so the order is kept.
+        return
+    problem = mr_date_problem(mr_date, latest, latest_no, today=date.today())
+    if not problem:
+        return
+    reason = (override_reason or "").strip()
+    if not reason:
+        raise MrDateOrderError(problem)
+    audit.log(conn, audit.ACTION_DATE_OVERRIDE, jute_mr_id=ref_mr_id, branch_id=branch_id,
+              detail={"mr_date": mr_date, "latest_mr_date": latest, "latest_mr_no": latest_no},
+              reason=reason, user_id=updated_by)
+
+
 def _get_next_bill_pass_no_in_txn(conn, branch_id: int, mr_date: date = None) -> int:
     """Get next bill_pass_no inside an existing transaction.
 
     Bill pass numbers are sequential per branch within a financial year
     (April 1 to March 31). FY window is derived from mr_date (the date being
     stamped on the row); mr_date=None keeps today's behavior.
+    A freed number whose date fits is handed out first (freed.take).
     """
+    slot = freed.take(conn, "billpass", branch_id, mr_date) if mr_date else None
+    if slot:
+        return slot
     fy_start, fy_end = _get_financial_year_bounds(mr_date)
     result = conn.execute(
         text("""SELECT COALESCE(MAX(bill_pass_no), 0) AS max_no
@@ -759,7 +840,10 @@ def _create_mr(conn, source_mr: dict, step: TransferStep,
             :invoice_no, :invoice_date, :invoice_amount
         )
     """, {
-        "gate_entry_no": _get_next_gate_entry_no(conn, step.branch_id, step.mr_date),
+        # taken once, by save_transfer_step (a second call would use up a
+        # freed number and then hand out the next one)
+        "gate_entry_no": (step.gate_entry_no
+                          or _get_next_gate_entry_no(conn, step.branch_id, step.mr_date)),
         "branch_mr_no": step.mr_no,
         "gate_entry_date": step.mr_date,
         "mr_date": step.mr_date,
@@ -970,12 +1054,50 @@ def _format_document_no(
     return "/".join(parts)
 
 
+# The ERP prints a sales invoice dated on or after this day with the short number, <co>[/<branch>]/<yyyy>/<n>
+# (ACPL/2627/30), and the older ones as <co>[/<branch>]/SI/<yy-yy>/<n> (ACPL/SI/26-27/30): GST allows an
+# invoice number 16 characters (ERP TKT-000378, owner ruling 2026-12-01: 1 Nov 2026, all companies). Must stay
+# equal to vowerp3be src/sales/invoiceNumber.py SALES_INVOICE_SHORT_NO_FROM -- the ERP builds the number from
+# sales_invoice.invoice_no every time it shows it, this app stores the same text in jute_mr.invoice_no.
+# First of a month on purpose: edit mode moves a date only inside its month, so an edit never changes shape.
+SALES_INVOICE_SHORT_NO_FROM = date(2026, 11, 1)
+
+
+def _format_sales_invoice_no(
+    invoice_no: Optional[int],
+    co_prefix: Optional[str],
+    branch_prefix: Optional[str],
+    invoice_date: date,
+) -> str:
+    """The seller invoice's number as the ERP prints it, for jute_mr.invoice_no.
+
+    'ACPL/2627/30' from SALES_INVOICE_SHORT_NO_FROM, 'ACPL/SI/26-27/30' before it; empty prefix parts are
+    dropped. Returns "" when invoice_no is None or 0.
+    """
+    if not invoice_no:
+        return ""
+    on = invoice_date.date() if isinstance(invoice_date, datetime) else invoice_date
+    if on < SALES_INVOICE_SHORT_NO_FROM:
+        return _format_document_no(invoice_no, co_prefix, branch_prefix, on, document_type="SI")
+    parts: list[str] = []
+    if co_prefix:
+        parts.append(co_prefix)
+    if branch_prefix:
+        parts.append(branch_prefix)
+    parts.extend([_format_financial_year(on).replace("-", ""), str(invoice_no)])
+    return "/".join(parts)
+
+
 def _get_next_invoice_no(conn, branch_id: int, invoice_date: date) -> int:
     """Next sequential invoice_no for a branch within the FY of invoice_date.
 
     FY window is derived from invoice_date so back-dated / forward-dated
     invoices are numbered within their own FY (matches _get_next_mr_number_in_txn).
+    A freed number whose date fits is handed out first (freed.take).
     """
+    slot = freed.take(conn, "invoice", branch_id, invoice_date)
+    if slot:
+        return slot
     fy_start, fy_end = _get_financial_year_bounds(invoice_date)
     result = conn.execute(
         text("""SELECT COALESCE(MAX(invoice_no), 0) AS max_no
@@ -1049,7 +1171,8 @@ def _create_sales_invoice(conn, seller_step: TransferStep,
     Returns dict with keys:
         invoice_id (int): Newly created sales_invoice.invoice_id
         invoice_no (int): Sequential invoice number for the seller's branch in the FY
-        invoice_no_formatted (str): '<co>/<branch>/SI/<FY>/<n>' for jute_mr.invoice_no
+        invoice_no_formatted (str): the printed number for jute_mr.invoice_no
+            ('<co>/<branch>/<yyyy>/<n>'; '<co>/<branch>/SI/<FY>/<n>' before 1 Nov 2026)
         invoice_date (date): Invoice date (= seller_step.mr_date)
         invoice_amount (float): Header invoice amount
         challan_date (date): Challan date (= seller_step.mr_date)
@@ -1059,8 +1182,8 @@ def _create_sales_invoice(conn, seller_step: TransferStep,
     challan_no = _get_next_challan_no(conn, seller_step.branch_id, seller_step.mr_date)
 
     co_prefix, branch_prefix = _get_seller_prefixes(conn, seller_step.branch_id)
-    invoice_no_formatted = _format_document_no(
-        invoice_no, co_prefix, branch_prefix, seller_step.mr_date, document_type="SI",
+    invoice_no_formatted = _format_sales_invoice_no(
+        invoice_no, co_prefix, branch_prefix, seller_step.mr_date,
     )
 
     # Price the seller's lines (id order) with precise decimal arithmetic
@@ -1254,12 +1377,25 @@ def _create_sales_invoice(conn, seller_step: TransferStep,
 
 # The ERP's money rules for an MR header, mirrored: vowerp3be
 # src/juteProcurement/mr.py (recompute_mr_money, calculate_mr_amounts,
-# calculate_tds_amount, get_cumulative_mr_value_for_party_in_fy) and totals.py
+# MR_TDS_VALUE_SQL / mr_tds_value, derive_mr_tds, calculate_tds_amount,
+# get_cumulative_mr_value_for_party_in_fy) and totals.py
 # (compute_jute_totals). A header the app writes is then exactly the header the
 # ERP itself would write, so its bill pass list, view and save agree. Keep in
 # step with those functions.
 ERP_TDS_THRESHOLD = 5000000.0   # 194Q: purchases from one party in a FY
 ERP_TDS_RATE = 0.001
+
+# What one jute_mr row counts for under 194Q: its value NET of claims (owner
+# ruling 2026-11-22, TKT-000344; mr.py MR_TDS_VALUE_SQL). Both the Rs 50 lakh
+# count and the TDS base use it -- never sum total_amount on its own for a
+# TDS purpose. On a chain hop the claim is the hop's OWN header claim (the
+# flat sum of the original claims: claims never cascade).
+_ERP_MR_TDS_VALUE_SQL = "COALESCE(total_amount, 0) - COALESCE(claim_amount, 0)"
+
+
+def erp_mr_tds_value(total_amount, claim_amount) -> float:
+    """mr_tds_value: Python side of _ERP_MR_TDS_VALUE_SQL."""
+    return float(total_amount or 0) - float(claim_amount or 0)
 
 # A hop MR (the lorry as received at a forwarding company) carries the 194Q
 # TDS the ERP's own approve would derive for that company's purchase from the
@@ -1298,12 +1434,13 @@ def mr_sequence_key(jute_mr_date, branch_mr_no, jute_mr_id) -> tuple:
 
 
 def _erp_cumulative_previous(conn, party_id, mr_date: date, branch_mr_no, mr_id: int) -> float:
-    """get_cumulative_mr_value_for_party_in_fy: total_amount of the party's
-    approved MRs of mr_date's financial year that come before (mr_date,
-    branch_mr_no, mr_id) -- READ ONLY."""
+    """get_cumulative_mr_value_for_party_in_fy: the NET-of-claim value
+    (total_amount - claim_amount, TKT-000344) of the party's approved MRs of
+    mr_date's financial year that come before (mr_date, branch_mr_no, mr_id)
+    -- READ ONLY."""
     fy_start, fy_end = _get_financial_year_bounds(mr_date)
     value = conn.execute(text(f"""
-        SELECT COALESCE(SUM(COALESCE(total_amount, 0)), 0)
+        SELECT COALESCE(SUM({_ERP_MR_TDS_VALUE_SQL}), 0)
         FROM jute_mr
         WHERE party_id = :party AND status_id = 3
           AND jute_mr_date IS NOT NULL
@@ -1318,7 +1455,11 @@ def _erp_cumulative_previous(conn, party_id, mr_date: date, branch_mr_no, mr_id:
 
 def _erp_tds_amount(cumulative_previous: float, current_total: float) -> float:
     """calculate_tds_amount: 0.1 % of what crosses Rs 50 lakh of the party's
-    approved MR value in the financial year."""
+    approved MR value in the financial year, in WHOLE RUPEES, 50 paise and up
+    rounding up (ERP owner ruling 2026-10-09). Both arguments are NET of
+    claims (TKT-000344): the caller nets them (erp_mr_tds_value); this only
+    applies threshold, rate and rounding. Decimal, so a .5 never lands on the
+    wrong side through float noise."""
     cumulative_after = cumulative_previous + current_total
     if cumulative_after <= ERP_TDS_THRESHOLD:
         return 0.0
@@ -1326,7 +1467,8 @@ def _erp_tds_amount(cumulative_previous: float, current_total: float) -> float:
         applicable = current_total
     else:
         applicable = cumulative_after - ERP_TDS_THRESHOLD
-    return round(applicable * ERP_TDS_RATE, 2)
+    return float((Decimal(str(applicable)) * Decimal(str(ERP_TDS_RATE)))
+                 .quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _erp_jute_totals(total_amount, claim_amount, tds_amount) -> tuple:
@@ -1344,12 +1486,13 @@ def _erp_money(conn, mr_id: int, tds_amount: Optional[float] = None,
     """The header money the ERP would compute for an MR from its active lines
     (calculate_mr_amounts + calculate_tds_amount + compute_jute_totals) --
     READ ONLY. tds_amount=None derives 194Q TDS as the ERP's approve and bill
-    pass do (derive_mr_tds): from the party's approved MRs of the FY that come
+    pass do (derive_mr_tds), on the MR's value NET of its own claim
+    (TKT-000344): from the party's approved MRs of the FY that come
     BEFORE this one in the ERP's sequence, placed by the MR's own stored
     jute_mr_date / branch_mr_no / jute_mr_id (so call it after those are
-    written) -- or from cumulative_previous, when the caller has computed
-    that figure itself (the repair script, which counts rows it has just
-    planned with their planned totals)."""
+    written) -- or from cumulative_previous (net of claims too), when the
+    caller has computed that figure itself (the repair script, which counts
+    rows it has just planned with their planned net values)."""
     sums = conn.execute(text("""
         SELECT COALESCE(SUM((COALESCE(accepted_weight, actual_weight, 0) / 100) * COALESCE(rate, 0)), 0),
                COALESCE(SUM((COALESCE(accepted_weight, actual_weight, 0) / 100) * COALESCE(claim_rate, 0)), 0)
@@ -1357,8 +1500,10 @@ def _erp_money(conn, mr_id: int, tds_amount: Optional[float] = None,
     """), {"id": mr_id}).fetchone()
     raw_total, raw_claim = float(sums[0] or 0), float(sums[1] or 0)
     total_amount, claim_amount = round(raw_total, 2), round(raw_claim, 2)
+    # As derive_mr_tds: the unrounded line sums, netted (calculate_mr_amounts).
+    tds_value = erp_mr_tds_value(raw_total, raw_claim)
     if tds_amount is None and cumulative_previous is not None:
-        tds_amount = _erp_tds_amount(float(cumulative_previous), raw_total)
+        tds_amount = _erp_tds_amount(float(cumulative_previous), tds_value)
     if tds_amount is None:
         hdr = conn.execute(text(
             "SELECT party_id, jute_mr_date, branch_mr_no FROM jute_mr WHERE jute_mr_id = :id"
@@ -1367,7 +1512,7 @@ def _erp_money(conn, mr_id: int, tds_amount: Optional[float] = None,
         if hdr and hdr[0] and hdr[1]:
             mr_date = hdr[1].date() if isinstance(hdr[1], datetime) else hdr[1]
             cumulative = _erp_cumulative_previous(conn, hdr[0], mr_date, hdr[2], mr_id)
-        tds_amount = _erp_tds_amount(cumulative, raw_total)
+        tds_amount = _erp_tds_amount(cumulative, tds_value)
     tds_amount = round(float(tds_amount), 2)
     roundoff, net_total = _erp_jute_totals(total_amount, claim_amount, tds_amount)
     return {"total_amount": total_amount, "claim_amount": claim_amount,
@@ -1409,8 +1554,10 @@ def _update_original_mr(conn, jute_mr_id: int, rate_multiplier: float,
                          use_new_rounding: bool = False,
                          challan_no: Optional[str] = None,
                          challan_date: Optional[date] = None,
-                         seller_invoice: Optional[dict] = None) -> None:
-    """Update the original MR with final rate/party and assign branch_mr_no.
+                         seller_invoice: Optional[dict] = None,
+                         mr_no: Optional[int] = None) -> None:
+    """Update the original MR with final rate/party and assign branch_mr_no
+    (`mr_no` when the caller has already taken the number).
 
     Args:
         rate_source_line_items: When provided, use these line items' rates as the
@@ -1433,7 +1580,7 @@ def _update_original_mr(conn, jute_mr_id: int, rate_multiplier: float,
     _ensure_party_types(conn, final_party_id, updated_by)
 
     # Assign branch_mr_no and bill_pass_no
-    new_mr_no = _get_next_mr_number_in_txn(conn, branch_id, mr_date)
+    new_mr_no = mr_no or _get_next_mr_number_in_txn(conn, branch_id, mr_date)
     new_bill_pass_no = _get_next_bill_pass_no_in_txn(conn, branch_id, mr_date)
 
     # Update each line item with its computed absolute rate.
@@ -1634,6 +1781,9 @@ def revert_original_mr(conn, jute_mr_id: int, step1_source_mr: dict, updated_by:
     """
     # What finalize overwrote on the header, read before its Final PO goes.
     original = _original_header(conn, jute_mr_id, step1_source_mr)
+    # The mill's MR / bill pass numbers are about to be cleared: a finalize
+    # again on a date that fits takes them back.
+    _free_mr_numbers(conn, jute_mr_id, updated_by, series=("mr", "billpass"))
 
     # The Final PO written at finalize goes first: if it cannot be removed
     # (an ERP user booked another MR against it) nothing else is touched.
@@ -1730,8 +1880,13 @@ def save_transfer_step(
     is_final: bool = False,
     original_source_mr_id: Optional[int] = None,
     use_new_rounding: bool = False,
+    date_override_reason: Optional[str] = None,
 ) -> dict:
     """Save a single transfer step: create MR + invoice.
+
+    The MR date must not be before the latest MR already numbered at the
+    step's branch in that financial year, nor after today (enforce_mr_date);
+    an admin passes `date_override_reason` to save anyway, which is logged.
 
     Args:
         source_mr_id: MR ID for fetching rate base (prev step's MR, or root for step 0)
@@ -1762,6 +1917,8 @@ def save_transfer_step(
     mr_id = None
     invoice_id = None
     po = None
+    if (date_override_reason or "").strip():
+        access.require_admin(updated_by)
     # Exact Decimal multiplier (1 + pct/100) when the step carries the % the
     # user typed; the float rate_multiplier otherwise. Posting then uses the
     # same arithmetic as the screen (see jute_mr_chain_helpers.hop_rate).
@@ -1792,6 +1949,14 @@ def save_transfer_step(
         source_mr = _load_mr_full(source_mr_id, conn)
         if not source_mr:
             raise ValueError(f"Source MR {source_mr_id} not found")
+
+        # A lorry is never received before it left where it came from.
+        problem = received_date_problem(
+            step.mr_date.date() if isinstance(step.mr_date, datetime) else step.mr_date,
+            came_from_date(source_mr, is_first_step),
+            "the gate entry" if is_first_step else "the previous transfer")
+        if problem:
+            raise ChainDateError(problem)
 
         # The endpoints the page sends, checked against the rows: the seller
         # of this step IS the source MR's company and branch (the invoice is
@@ -1828,6 +1993,14 @@ def save_transfer_step(
                     f"Root MR {root_mr_id} is not Pending (13) in the ERP; "
                     f"cannot start a new transfer chain (status={root_status})"
                 )
+            # TKT-000439: an MR No. left by an ERP approve -> reopen. A chain
+            # started on it could never continue (every later step reads the
+            # number as 'finalized'): reset it as a fresh entry first.
+            if root_branch_mr_no is not None:
+                raise ValueError(
+                    f"MR {root_mr_id} still carries MR No. {root_branch_mr_no} from an earlier "
+                    "approval; use 'Reset as fresh entry' on the chain page first"
+                )
             if conn.execute(
                 text("SELECT 1 FROM jute_mr WHERE src_jute_mr_id = :root "
                      "AND transfer_mode = 0 LIMIT 1"),
@@ -1857,6 +2030,11 @@ def save_transfer_step(
             # tab or a double save would otherwise add a hop after the
             # finalize, or a second hop to the same seller.
             if root_branch_mr_no is not None:
+                if int(root_status or 0) != 3:
+                    raise ValueError(
+                        f"MR {root_mr_id} still carries MR No. {root_branch_mr_no} from an "
+                        "earlier approval; use 'Reset as fresh entry' on the chain page first"
+                    )
                 raise ValueError(
                     f"Root MR {root_mr_id} is already finalized; refresh the page"
                 )
@@ -1871,9 +2049,13 @@ def save_transfer_step(
                     "was loaded (saved from another session?); refresh the page"
                 )
 
+        enforce_mr_date(conn, step.branch_id, step.mr_date, updated_by,
+                        date_override_reason, ref_mr_id=root_mr_id)
+
         # Assign MR number inside transaction
         step.mr_no = _get_next_mr_number_in_txn(conn, step.branch_id, step.mr_date)
-        step.gate_entry_no = _get_next_gate_entry_no(conn, step.branch_id, step.mr_date)
+        if not is_final:    # the mill's MR keeps the lorry's own gate entry number
+            step.gate_entry_no = _get_next_gate_entry_no(conn, step.branch_id, step.mr_date)
 
         if is_first_step:
             # Step[0]: first receiver gets MR from original supplier
@@ -1977,6 +2159,7 @@ def save_transfer_step(
                     challan_no=inv_challan_no,
                     challan_date=step.challan_date or inv_challan_date,
                     seller_invoice=seller_invoice,
+                    mr_no=step.mr_no,
                 )
                 # The origin's final PO on the last forwarding company, from
                 # the root's lines as just re-priced. The root MR itself keeps
@@ -2021,10 +2204,30 @@ def _invoice_ids_for_mr(conn, mr_id: int) -> list:
     return [r[0] for r in rows]
 
 
+def _free_mr_numbers(conn, mr_id: int, updated_by: Optional[int] = None,
+                     series: tuple = ("mr", "gate", "billpass")) -> None:
+    """Remember the numbers an MR holds, just before it is deleted or
+    un-finalized, so a later save whose date fits takes them back (freed.py)."""
+    row = conn.execute(text(
+        "SELECT branch_id, branch_mr_no, jute_mr_date, jute_gate_entry_no, jute_gate_entry_date, "
+        "bill_pass_no, bill_pass_date FROM jute_mr WHERE jute_mr_id = :id"), {"id": mr_id}).fetchone()
+    if not row:
+        return
+    held = {"mr": (row[1], row[2]), "gate": (row[3], row[4]), "billpass": (row[5], row[6])}
+    for name in series:
+        freed.record(conn, name, row[0], held[name][0], held[name][1], mr_id, updated_by)
+
+
 def _delete_invoice(conn, invoice_id: int) -> None:
     """Hard-delete one chain invoice from all four of its tables (the claim
     breakdown in sales_invoice_jute_dtl has no FK and used to be left behind),
-    each by primary key -- see database.delete_by_ids."""
+    each by primary key -- see database.delete_by_ids. Its number is
+    remembered as freed (freed.py)."""
+    inv = conn.execute(text(
+        "SELECT branch_id, invoice_no, invoice_date FROM sales_invoice WHERE invoice_id = :id"),
+        {"id": invoice_id}).fetchone()
+    if inv:
+        freed.record(conn, "invoice", inv[0], inv[1], inv[2], invoice_id)
     dtl_ids = select_ids(conn, """
         SELECT invoice_line_item_id FROM sales_invoice_dtl WHERE invoice_id = :id
     """, {"id": invoice_id})
@@ -2106,6 +2309,7 @@ def _delete_transfer_step_in_txn(conn, jute_mr_id: int, updated_by: int) -> Opti
     # jute_mr_id index, where ERP gate entries insert new lines)
     delete_by_ids(conn, "jute_mr_li", "jute_mr_li_id", select_ids(
         conn, "SELECT jute_mr_li_id FROM jute_mr_li WHERE jute_mr_id = :id", {"id": jute_mr_id}))
+    _free_mr_numbers(conn, jute_mr_id, updated_by)
     conn.execute(text("DELETE FROM jute_mr WHERE jute_mr_id = :id"), {"id": jute_mr_id})
     return deleted_po
 
@@ -2150,6 +2354,7 @@ def delete_chain_from_step(root_mr_id: int, from_mr_id: int, updated_by: int) ->
     Returns what was removed: {'deleted_mr_ids': [...], 'deleted_pos':
     [printed PO numbers], 'reverted': bool} (all empty/False on a no-op).
     """
+    access.require_admin(updated_by)
     summary = {"deleted_mr_ids": [], "deleted_pos": [], "reverted": False}
     with DatabaseConnection.get_transaction() as conn:
         # Lock the root first: serialises this against any concurrent save
@@ -2179,7 +2384,11 @@ def delete_chain_from_step(root_mr_id: int, from_mr_id: int, updated_by: int) ->
 
         ordered = _reconstruct_chain(chain_mrs, root_co_id)
 
-        was_complete = root_mr.get("branch_mr_no") is not None
+        # Finalized = Approved + MR No. + hops (is_chain_finalized). A Pending
+        # root with a leftover ERP MR No. is NOT finalized: reverting it would
+        # re-price its lines from step 1's (marked-up) rates.
+        was_complete = is_chain_finalized(root_mr.get("status_id"),
+                                          root_mr.get("branch_mr_no"), True)
 
         # Snapshot Step 1 BEFORE any deletes (Step 1 = first transferred MR).
         step1_source_mr = None
@@ -2234,6 +2443,121 @@ def delete_chain_from_step(root_mr_id: int, from_mr_id: int, updated_by: int) ->
                 {"uid": updated_by, "id": root_mr_id},
             )
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Reset a Pending root as a fresh entry (TKT-000439, 2026-12-13)
+# ---------------------------------------------------------------------------
+
+def _live_bill_vouchers(conn, mr_id: int) -> list:
+    """Voucher numbers of the MR's live accounting posting (JUTE_BILLPASS,
+    approved, not reversed). VoWERP's Reopen reverses it; this app never
+    touches vouchers, so a live one blocks the reset."""
+    rows = conn.execute(text("""
+        SELECT acc_voucher_id, voucher_no FROM acc_voucher
+        WHERE source_doc_type = 'JUTE_BILLPASS' AND source_doc_id = :id
+          AND status_id = 3 AND COALESCE(is_reversed, 0) = 0 AND COALESCE(active, 1) = 1
+        ORDER BY acc_voucher_id
+    """), {"id": int(mr_id)}).fetchall()
+    return [r[1] or f"#{r[0]}" for r in rows]
+
+
+def _fresh_entry_facts(conn, root_mr_id: int, lock: bool = False):
+    """(root row, plan) on the caller's connection; (None, None) when the MR
+    does not exist."""
+    root = conn.execute(text(
+        "SELECT jute_mr_id, branch_id, status_id, transfer_mode, src_jute_mr_id, branch_mr_no, "
+        "jute_mr_date, bill_pass_no, bill_pass_date, bill_pass_complete, tds_amount "
+        "FROM jute_mr WHERE jute_mr_id = :id" + (" FOR UPDATE" if lock else "")),
+        {"id": int(root_mr_id)}).fetchone()
+    if not root:
+        return None, None
+    root = dict(root._mapping)
+    has_chain = conn.execute(text(
+        "SELECT 1 FROM jute_mr WHERE src_jute_mr_id = :id AND transfer_mode = 0 LIMIT 1"),
+        {"id": int(root_mr_id)}).fetchone() is not None
+    final_pos = []
+    for po_id in po_ops.find_final_po_ids(conn, root_mr_id):
+        po_no = conn.execute(text("SELECT po_no FROM jute_po WHERE jute_po_id = :id"),
+                             {"id": po_id}).scalar()
+        final_pos.append(f"no. {po_no} (id {po_id})")
+    plan = fresh_entry_plan(root, has_chain=has_chain,
+                            live_vouchers=_live_bill_vouchers(conn, root_mr_id),
+                            final_pos=final_pos)
+    plan["has_chain"] = has_chain
+    return root, plan
+
+
+def plan_fresh_entry_reset(root_mr_id: int) -> Optional[dict]:
+    """What 'Reset as fresh entry' would clear on this root and what stops it
+    (jute_mr_chain_helpers.fresh_entry_plan) -- read only, for the page's
+    confirmation. None when the MR does not exist."""
+    with DatabaseConnection.get_connection() as conn:
+        _, plan = _fresh_entry_facts(conn, root_mr_id)
+    return plan
+
+
+def reset_root_as_fresh(root_mr_id: int, updated_by: int, reason: str,
+                        expected_markers: Optional[list] = None) -> dict:
+    """Clear what an earlier ERP approval (or a finalize) left on a Pending
+    (13) root, so it starts a chain like a fresh lorry: MR No., bill pass
+    no. / date / complete flag, a non-zero 194Q TDS (money recomputed the
+    ERP's Pending way, TDS 0) and a leftover Final transfer PO. The lorry's
+    lines, party, dates, supplier invoice fields and chain hops are kept.
+
+    Admins only, reason required. One transaction with the root locked; the
+    old MR No. / bill pass no. go to jt_freed_no (a later finalize whose date
+    fits takes them back, as after an un-finalize) and the whole change --
+    old values included -- to jt_change_log; refused when it cannot be
+    logged. `expected_markers` (the field list the user confirmed) must still
+    match, otherwise nothing is written.
+
+    Returns {'old_mr_no', 'old_bill_pass_no', 'cleared': [labels],
+    'deleted_pos': [printed PO numbers]}.
+    """
+    access.require_admin(updated_by)
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("Give a reason for the reset")
+    with DatabaseConnection.get_transaction() as conn:
+        root, plan = _fresh_entry_facts(conn, root_mr_id, lock=True)
+        if root is None:
+            raise ValueError(f"MR {root_mr_id} not found")
+        if plan["blockers"]:
+            raise ValueError(" ".join(plan["blockers"]))
+        if not plan["markers"]:
+            raise ValueError(f"MR {root_mr_id} has nothing left to reset; refresh the page")
+        fields = [f for f, _ in plan["markers"]]
+        if expected_markers is not None and sorted(expected_markers) != sorted(fields):
+            raise ValueError(f"MR {root_mr_id} has changed since the page was loaded; refresh "
+                             "the page and confirm again")
+
+        _free_mr_numbers(conn, root_mr_id, updated_by, series=("mr", "billpass"))
+        deleted = po_ops.delete_final_po(conn, root_mr_id) if "final_po" in fields else []
+        conn.execute(text("""
+            UPDATE jute_mr SET
+                branch_mr_no = NULL,
+                bill_pass_no = NULL,
+                bill_pass_date = NULL,
+                bill_pass_complete = CASE WHEN bill_pass_complete = 1 THEN 0
+                                          ELSE bill_pass_complete END,
+                updated_by = :uid,
+                updated_date_time = NOW()
+            WHERE jute_mr_id = :id
+        """), {"uid": updated_by, "id": int(root_mr_id)})
+        if "tds_amount" in fields:
+            _erp_recompute_money(conn, root_mr_id, tds_amount=0.0)
+        old = {k: root.get(k) for k in ("branch_mr_no", "bill_pass_no", "bill_pass_date",
+                                        "bill_pass_complete", "tds_amount", "status_id")}
+        audit.log(conn, audit.ACTION_RESET_FRESH, jute_mr_id=int(root_mr_id),
+                  branch_id=root.get("branch_id"),
+                  detail={"old": old, "cleared": [label for _, label in plan["markers"]],
+                          "deleted_pos": [p["po_no_formatted"] for p in deleted],
+                          "has_chain": plan["has_chain"]},
+                  reason=reason, user_id=updated_by)
+    return {"old_mr_no": plan["old_mr_no"], "old_bill_pass_no": plan["old_bill_pass_no"],
+            "cleared": [label for _, label in plan["markers"]],
+            "deleted_pos": [p["po_no_formatted"] for p in deleted]}
 
 
 # ---------------------------------------------------------------------------

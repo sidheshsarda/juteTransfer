@@ -20,6 +20,7 @@ from ..queries import (
     get_transfer_chain,
     get_warehouses_by_branch,
     get_invoice_details_by_mr_id,
+    get_last_fresh_reset,
 )
 from ..jute_mr_chain_helpers import (
     _group_by_mr,
@@ -30,8 +31,15 @@ from ..jute_mr_chain_helpers import (
     _calculate_line_item_amount,
     _stored_amount,
     is_root_eligible_for_new_chain,
+    is_chain_finalized,
+    leftover_markers,
+    default_step_date,
 )
-from ..transfer import save_transfer_step, delete_chain_from_step, TransferStep
+from ..transfer import (save_transfer_step, delete_chain_from_step, TransferStep,
+                        MrDateOrderError, ChainDateError, plan_fresh_entry_reset,
+                        reset_root_as_fresh)
+from ..auth import is_admin
+from ..edit_ops import edit_chain_step
 
 FLASH_KEY = "chain_flash"
 # Every '% Rate Increase' box is a widget keyed 'pct_input_<root mr>_<step>'.
@@ -78,6 +86,8 @@ def _drop_chain_state(filter_key: str, mr_id: int, keep_selection: bool = True) 
         f"chains_map_{filter_key}",
         f"step_line_items_{filter_key}_{mr_id}",
         f"orig_po_{filter_key}",
+        f"reset_plan_{filter_key}",
+        f"reset_note_{filter_key}",
     ]
     if not keep_selection:
         keys.append(f"selected_row_{filter_key}")
@@ -112,7 +122,8 @@ def _chain_changed(steps, chain_data, is_finalized: bool, mr_id: int) -> bool:
 
 
 STEP_WIDGETS = ("company", "date", "transport", "lc_ref", "lc_date", "po_lc", "od_lc",
-                "pct_input", "pct", "confirm_delete")
+                "pct_input", "pct", "confirm_delete", "dateovr",
+                "editdate", "editwh", "editwhy", "editooo")
 
 
 def _step_widget_keys(mr_id: int, step_index: int) -> list:
@@ -129,15 +140,14 @@ def _lorry_widget_keys(mr_id: int) -> list:
     return [k for k in st.session_state if isinstance(k, str) and k.startswith(prefixes)]
 
 
-def _source_mr_date(source_row):
-    """The selected MR's date (the default date of a new step); today when
-    the row has none."""
-    raw = None
-    if source_row is not None and "MR DATE" in getattr(source_row, "index", []):
-        raw = source_row.get("MR DATE")
-    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
-        return date.today()
-    return raw
+def _new_step_date(earlier_steps, source_row):
+    """The date a new step starts with (the user can still change it): the
+    previous transfer's date, else the lorry's gate entry date -- never
+    simply today (owner rule 2026-11-17)."""
+    gate = None
+    if source_row is not None and "Jute Gate Entry Date" in getattr(source_row, "index", []):
+        gate = source_row.get("Jute Gate Entry Date")
+    return default_step_date(earlier_steps, gate)
 
 
 def _mr_label(step: dict) -> str:
@@ -496,7 +506,8 @@ def _render_mr_table(filter_key):
             # filling in looks the same after the reload as before it.
             data = (f"raw_df_{filter_key}", f"source_df_{filter_key}",
                     f"line_items_{filter_key}", f"transfers_{filter_key}",
-                    f"chains_map_{filter_key}", f"orig_po_{filter_key}")
+                    f"chains_map_{filter_key}", f"orig_po_{filter_key}",
+                    f"reset_plan_{filter_key}", f"reset_note_{filter_key}")
             for key in [k for k in st.session_state if isinstance(k, str)
                         and (k in data or k.startswith(f"step_line_items_{filter_key}_"))]:
                 st.session_state.pop(key, None)
@@ -648,18 +659,24 @@ def _render_chain_editor(filter_key):
 
     transfers = st.session_state[transfers_key]
 
-    # Detect finalization (chain completed back to origin). When finalized, the
-    # return-to-origin step is the in-place updated source MR — there is no
-    # separate jute_mr row for it, so we synthesize one. Always initialize this
-    # so downstream code can rely on it.
-    # NOTE: `branch_mr_no` is an Integer column; pandas surfaces DB NULL as
-    # float('nan'), and bool(NaN) is True in Python — hence the pd.notna guard.
-    _raw_ejm = row.get("EJM MR No.")
-    is_finalized = pd.notna(_raw_ejm) and bool(_raw_ejm)
-
     # The saved chain as the database holds it (the month was just read).
     chain_data = chains_map.get(mr_id)
+    has_chain = chain_data is not None and not chain_data.empty
     step_line_items_key = f"step_line_items_{filter_key}_{mr_id}"
+
+    # Detect finalization (chain completed back to origin). When finalized, the
+    # return-to-origin step is the in-place updated source MR — there is no
+    # separate jute_mr row for it, so we synthesize one. Finalized = Approved
+    # + MR No. + hops (is_chain_finalized; NaN-safe). An MR No. alone is not
+    # enough: VoWERP's Reopen keeps it, and a lorry approved by mistake,
+    # reopened and set to Pending used to vanish from chain creation here
+    # (TKT-000439) -- it now gets the 'Reset as fresh entry' panel instead.
+    is_finalized = is_chain_finalized(row.get("status_id_raw"), row.get("EJM MR No."), has_chain)
+    root_markers = leftover_markers(_root_marker_fields(row))
+    if root_markers:
+        _render_fresh_reset_panel(filter_key, mr_id, row, has_chain)
+        if not has_chain:
+            return          # no chain can start until the reset
 
     # A chain kept from an earlier run (typed steps included) is only reused
     # while the database still shows the same saved steps; otherwise it is
@@ -814,9 +831,11 @@ def _render_chain_editor(filter_key):
 
         # Add blank step for new entry — but NOT when the chain is finalized
         # (the synthetic return-to-origin step is the terminal state).
-        if not is_finalized:
+        # Nor while the root carries a leftover MR No.: no step can be saved
+        # until it is reset (the panel above says so).
+        if not is_finalized and not root_markers:
             new_step = _empty_transfer_step()
-            new_step["mr_date"] = raw_mr_date
+            new_step["mr_date"] = _new_step_date(transfers[mr_id], row)
             transfers[mr_id].append(new_step)
 
     steps = transfers[mr_id]
@@ -860,6 +879,7 @@ def _render_chain_editor(filter_key):
         st.write("**Original PO:** could not be read just now — it is read again on the next tap")
     else:
         st.write("**Original PO:** none in the ERP")
+    _render_reset_note(filter_key, mr_id)
 
     # Render all steps
     for i, step in enumerate(steps):
@@ -890,6 +910,115 @@ def _render_chain_editor(filter_key):
             base_step_index=base_step_index,
             root_line_items=li_data,
         )
+
+
+def _root_marker_fields(row) -> dict:
+    """The overview row's root fields under their jute_mr names, for
+    jute_mr_chain_helpers.leftover_markers."""
+    return {"status_id": row.get("status_id_raw"), "branch_mr_no": row.get("EJM MR No."),
+            "bill_pass_no": row.get("mr_bill_pass_no"),
+            "bill_pass_complete": row.get("mr_bill_pass_complete"),
+            "tds_amount": row.get("mr_tds_amount")}
+
+
+def _render_reset_note(filter_key, mr_id) -> None:
+    """After a 'Reset as fresh entry': which MR No. the lorry had, so staff
+    can put it back after finalize if they want (read once per lorry)."""
+    cache = st.session_state.setdefault(f"reset_note_{filter_key}", {})
+    if mr_id not in cache:
+        try:
+            cache[mr_id] = get_last_fresh_reset(mr_id)
+        except Exception:
+            _log.exception("Reading the reset note of MR %s failed", mr_id)
+            cache[mr_id] = None
+    note = cache.get(mr_id)
+    if not note:
+        return
+    old = (note.get("detail") or {}).get("old") or {}
+    when = note.get("created_date_time")
+    when = when.strftime("%d-%m-%Y") if hasattr(when, "strftime") else str(when or "")[:10]
+    parts = []
+    if old.get("branch_mr_no") is not None:
+        parts.append(f"MR No. {old['branch_mr_no']}")
+    if old.get("bill_pass_no") is not None:
+        parts.append(f"bill pass no. {old['bill_pass_no']}")
+    st.caption(f"Reset as fresh entry on {when}: earlier {' and '.join(parts) or 'markers'} "
+               f"cleared (reason: {note.get('reason') or '—'}). If wanted, restore the old MR No. "
+               "after the chain is finalized (finalize re-uses it by itself when the date fits).")
+
+
+def _render_fresh_reset_panel(filter_key, mr_id, row, has_chain) -> None:
+    """A Pending lorry that still carries an earlier approval's MR No. / bill
+    pass (VoWERP approve -> Reopen -> Pending): list what makes it look
+    transferred and, for an admin, the confirmed 'Reset as fresh entry'."""
+    if not has_chain:
+        st.divider()
+        st.subheader(f"Transfer Chain — {row.get('Jute Gate Entry No', 'N/A')} "
+                     f"({row.get('Jute Supplier', 'N/A')})")
+    plans = st.session_state.setdefault(f"reset_plan_{filter_key}", {})
+    if mr_id not in plans:
+        try:
+            plans[mr_id] = plan_fresh_entry_reset(mr_id)
+        except Exception:
+            _log.exception("Reading the reset plan of MR %s failed", mr_id)
+            st.error("Could not read this lorry's state just now — tap Reload to try again.")
+            return
+    plan = plans.get(mr_id)
+    if not plan:
+        return
+    markers, blockers = plan["markers"], plan["blockers"]
+    if not markers and not blockers:
+        return
+    st.warning(
+        "This lorry is Pending (Transfer) but still carries what an earlier approval left on "
+        "it, so it looks already transferred and "
+        + ("its chain cannot continue" if has_chain else "no chain can start")
+        + ":\n" + "".join(f"\n- {label}" for _, label in markers))
+    for text_ in blockers:
+        st.error(text_)
+    if blockers or not markers:
+        return
+    if not is_admin():
+        st.info("A transfer admin can reset it as a fresh entry.")
+        return
+    old_no = plan.get("old_mr_no")
+    keep = (f" The old MR No. {old_no} is kept in the change log and shown on this lorry, so "
+            "it can be restored after finalize." if old_no is not None else "")
+    st.text_input("Reason for the reset", key=f"reset_why_{mr_id}",
+                  placeholder="e.g. approved by mistake in VoWERP, reopened for transfer")
+    confirm = st.checkbox(
+        "Yes, clear the markers listed above so the lorry starts as a fresh entry "
+        "(lines, party, dates and supplier invoice stay)." + keep,
+        key=f"reset_ok_{mr_id}")
+    reason = st.session_state.get(f"reset_why_{mr_id}") or ""
+    if st.button("Reset as fresh entry", key=f"reset_btn_{mr_id}", type="primary",
+                 disabled=not (confirm and reason.strip())):
+        try:
+            summary = reset_root_as_fresh(
+                mr_id, st.session_state.get("user_id", 1), reason,
+                expected_markers=[field for field, _ in markers])
+        except ValueError as e:
+            plans.pop(mr_id, None)          # read again on the next run
+            st.error(str(e))
+            return
+        except Exception:
+            _log.exception("Reset as fresh entry of MR %s failed", mr_id)
+            st.error("The reset failed and nothing was changed — try again, or tap Reload.")
+            return
+        message = "Reset as fresh entry — " + "; ".join(summary["cleared"]) + " cleared"
+        if summary.get("deleted_pos"):
+            message += "; transfer PO " + ", ".join(summary["deleted_pos"]) + " removed"
+        message += "."
+        if summary.get("old_mr_no") is not None:
+            message += (f" Note the old MR No. {summary['old_mr_no']} to restore it after "
+                        "finalize if wanted.")
+        _flash("success", message)
+        _drop_chain_state(filter_key, mr_id)
+        for key in (f"reset_plan_{filter_key}", f"reset_note_{filter_key}",
+                    f"reset_why_{mr_id}", f"reset_ok_{mr_id}"):
+            st.session_state.pop(key, None)
+        _clear_tracker_cache()
+        st.rerun()
 
 
 # TODO: Extract to jute_mr_page_helpers.py (shared with jute_mr.py)
@@ -1204,13 +1333,17 @@ def _render_step_card(step_index, step, all_steps, line_items, original_total_am
         _render_step_line_items(step_index, line_items, all_steps, is_saved=is_saved, base_step_index=base_step_index)
 
         # Action buttons
-        if is_saved:
+        if is_saved and not is_admin():
+            st.caption("Saved. Only a transfer admin can change or delete a saved step.")
+        elif is_saved:
             # Saved steps: "Delete from here" deletes this step and every
             # later one -- MRs, invoices and transfer POs, on production, so
             # it takes a confirming tick first (one mis-tap on a phone must
             # not be enough). The tick is a plain widget: unticked on the
             # next visit to the card.
             saved_mr_id = step.get("saved_mr_id")
+            if saved_mr_id:
+                _render_edit_box(step_index, step, mr_id, filter_key, current_date)
             confirm_key = f"confirm_delete_{mr_id}_{step_index}"
             confirmed = st.checkbox(
                 _delete_confirm_label(step_index, step, all_steps),
@@ -1244,6 +1377,16 @@ def _render_step_card(step_index, step, all_steps, line_items, original_total_am
 
         elif step.get("company"):
             # Unsaved steps with company set: save, clear, or remove
+            if is_admin():
+                # MR date order rule (transfer.enforce_mr_date): an admin may
+                # save an out-of-order date by giving a reason, which is logged.
+                with st.expander("Date override (admin)"):
+                    st.text_input(
+                        "Reason for an MR date before the branch's latest MR",
+                        key=f"dateovr_{mr_id}_{step_index}",
+                        help="Leave empty to keep the date rule. With a reason, the step is "
+                             "saved even if its date is out of order, and the reason is logged.",
+                    )
             col_save, col_clear, col_delete = st.columns(3)
 
             with col_save:
@@ -1254,7 +1397,8 @@ def _render_step_card(step_index, step, all_steps, line_items, original_total_am
                 if st.button("Clear", key=f"clear_{mr_id}_{step_index}",
                              help="Empty this step: company, date, godown, LC fields and %"):
                     all_steps[step_index] = _empty_transfer_step()
-                    all_steps[step_index]["mr_date"] = _source_mr_date(source_row)
+                    all_steps[step_index]["mr_date"] = _new_step_date(all_steps[:step_index],
+                                                                      source_row)
                     for k in _step_widget_keys(mr_id, step_index):
                         st.session_state.pop(k, None)
                     st.rerun()
@@ -1272,7 +1416,7 @@ def _render_step_card(step_index, step, all_steps, line_items, original_total_am
                     if not any(not s.get("saved_mr_id") for s in all_steps):
                         # Never leave the chain without a step to type into.
                         blank = _empty_transfer_step()
-                        blank["mr_date"] = _source_mr_date(source_row)
+                        blank["mr_date"] = _new_step_date(all_steps, source_row)
                         all_steps.append(blank)
                     st.rerun()
 
@@ -1394,6 +1538,64 @@ def _render_step_line_items(step_index, line_items, all_steps, is_saved=False, b
     st.dataframe(df, use_container_width=True, hide_index=True)
 
 
+def _render_edit_box(step_index, step, mr_id, filter_key, current_date):
+    """Edit mode for a saved step (admins): date and godown changed in place,
+    every number kept (edit_ops.edit_chain_step). Widgets are seeded once from
+    the saved step and keyed, never given value=."""
+    suffix = f"{mr_id}_{step_index}"
+    is_return = bool(step.get("is_final_return"))
+    with st.expander("Edit this step (admin)"):
+        st.caption("Changes the saved step in place: MR, invoice and PO numbers stay the same. "
+                   "The date can move within its month only.")
+        date_key = f"editdate_{suffix}"
+        if date_key not in st.session_state:
+            st.session_state[date_key] = current_date
+        new_date = st.date_input("MR date", key=date_key)
+
+        new_wh, current_wh = None, step.get("warehouse_id")
+        if not is_return:
+            _, co_branch_mapping = get_company_branch_options()
+            branch_id = co_branch_mapping.get(step.get("company", ""), (None, None))[1]
+            warehouses = get_warehouses_by_branch(branch_id) if branch_id else {}
+            if warehouses:
+                wh_key = f"editwh_{suffix}"
+                wh_ids = list(warehouses)
+                if wh_key not in st.session_state and current_wh in wh_ids:
+                    st.session_state[wh_key] = current_wh
+                new_wh = st.selectbox("Godown", options=wh_ids, key=wh_key,
+                                      format_func=lambda wid: warehouses.get(wid, str(wid)))
+        reason = st.text_input("Reason (required, kept in the change log)", key=f"editwhy_{suffix}")
+        out_of_order = st.checkbox("Save even if the date is out of the branch's MR date order",
+                                   key=f"editooo_{suffix}")
+        date_changed = new_date != current_date
+        wh_changed = new_wh is not None and new_wh != current_wh
+        if st.button("Save changes", key=f"editsave_{suffix}",
+                     disabled=not (date_changed or wh_changed)):
+            try:
+                changed = edit_chain_step(
+                    mr_id, int(step["saved_mr_id"]), reason=reason,
+                    updated_by=st.session_state.get("user_id", 1),
+                    new_date=new_date if date_changed else None,
+                    new_warehouse_id=int(new_wh) if wh_changed else None,
+                    allow_out_of_order=out_of_order,
+                )
+            except Exception as e:
+                st.error(f"Step {step_index + 1} was not changed: {e}")
+                return
+            parts = []
+            if "mr_date" in changed:
+                parts.append(f"date {new_date:%d-%m-%Y}")
+            if "warehouse_id" in changed:
+                parts.append("godown")
+            if "tds_amount" in changed:
+                parts.append(f"TDS {changed['tds_amount'][0]:,.2f} to {changed['tds_amount'][1]:,.2f}")
+            _flash("success", f"Step {step_index + 1} changed: " + ", ".join(parts or ["nothing"])
+                   + ". Numbers unchanged.")
+            _clear_tracker_cache()
+            _drop_chain_state(filter_key, mr_id)
+            st.rerun()
+
+
 def _save_step(step_index, step, all_steps, line_items, original_total_amount, mr_id, filter_key):
     """
     Save step to database via save_transfer_step().
@@ -1513,6 +1715,8 @@ def _save_step(step_index, step, all_steps, line_items, original_total_amount, m
             is_final=is_final,
             original_source_mr_id=mr_id,
             use_new_rounding=True,
+            date_override_reason=(st.session_state.get(f"dateovr_{mr_id}_{step_index}") or None
+                                  if is_admin() else None),
         )
 
         # Clear cache to force reload on next render
@@ -1536,6 +1740,12 @@ def _save_step(step_index, step, all_steps, line_items, original_total_amount, m
             _flash("success", f"{msg}.")
         st.rerun()
 
+    except ChainDateError as e:
+        st.error(f"Step {step_index + 1} was not saved: {e}")
+    except MrDateOrderError as e:
+        st.error(f"Step {step_index + 1} was not saved: {e} "
+                 + ("To save it anyway, give a reason under 'Date override (admin)'."
+                    if is_admin() else "Only a transfer admin can save an out-of-order date."))
     except Exception as e:
         # The whole step is one transaction: a failure writes nothing. The
         # traceback goes to the server log (.logs/jt.log), not to the phone.

@@ -32,8 +32,208 @@ def is_root_eligible_for_new_chain(status_id) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Finalized root vs. a Pending root with markers left by an earlier approval
+# (TKT-000439, 2026-12-13)
+# ---------------------------------------------------------------------------
+#
+# The ERP's Reopen (vowerp3be mr.reopen_mr) clears the bill pass, the totals and
+# approval_level but KEEPS branch_mr_no (so that a re-approval gets the same
+# number back). A lorry that was approved by mistake, reopened and set to
+# Pending therefore still carries an MR No. -- and the chain page used to read
+# any MR No. as "already finalized" and offered nothing. A root is finalized
+# only when all three hold: Approved (3), MR No. set, chain hops exist
+# (finalize writes 3 + the number; un-finalize clears both and sets 13).
+
+FINALIZED_ROOT_STATUS = 3
+
+# What a reset as fresh entry clears on a Pending root, in display order.
+# The supplier's invoice no / date / amount are NOT here: on a root that never
+# came back from a chain they are the supplier's own bill (entered at the
+# ERP's bill pass), and Reopen leaves them as well.
+FRESH_RESET_FIELDS = (
+    ("branch_mr_no", "MR No. {v} (left by an earlier approval — VoWERP's Reopen keeps it)"),
+    ("bill_pass_no", "Bill pass no. {v}"),
+    ("bill_pass_date", "Bill pass date {v}"),
+    ("bill_pass_complete", "Bill pass marked complete"),
+    ("tds_amount", "194Q TDS ₹{v:,.2f} (a Pending MR carries none)"),
+)
+
+
+def _present(value) -> bool:
+    """A real value: not None / NaN / '' / 0."""
+    if value is None:
+        return False
+    try:
+        if pd.isna(value):
+            return False
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, str):
+        return value.strip() != ""
+    if isinstance(value, (int, float, Decimal)):
+        return value != 0
+    return True
+
+
+def _int_or_none(value):
+    try:
+        return int(value) if _present(value) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def is_chain_finalized(status_id, branch_mr_no, has_chain: bool) -> bool:
+    """True when the chain came back to the mill: Approved (3), MR No. set and
+    chain hops present. An MR No. alone proves nothing (Reopen keeps it)."""
+    return (bool(has_chain) and _present(branch_mr_no)
+            and _int_or_none(status_id) == FINALIZED_ROOT_STATUS)
+
+
+def leftover_markers(root: dict) -> list:
+    """(field, label) for every marker of an earlier approval / finalize that a
+    Pending (13) root still carries; [] for any other status. `root` has
+    jute_mr column names (missing keys count as empty)."""
+    if _int_or_none(root.get("status_id")) != NEW_CHAIN_ROOT_STATUS:
+        return []
+    out = []
+    for field, label in FRESH_RESET_FIELDS:
+        value = root.get(field)
+        if field == "bill_pass_complete":
+            if _int_or_none(value) == 1:
+                out.append((field, label))
+        elif _present(value):
+            shown = float(value) if field == "tds_amount" else (
+                _int_or_none(value) if field in ("branch_mr_no", "bill_pass_no") else value)
+            out.append((field, label.format(v=shown)))
+    return out
+
+
+def fresh_entry_plan(root: dict, *, has_chain: bool = False, live_vouchers=(),
+                     final_pos=()) -> dict:
+    """What 'Reset as fresh entry' would clear on a root, and what stops it.
+
+    root: the jute_mr row (column names). has_chain: hop MRs point at it.
+    live_vouchers: voucher numbers of its live JUTE_BILLPASS accounting
+    vouchers (status 3, not reversed). final_pos: printed numbers of Final
+    transfer POs still carrying its marker.
+
+    Returns {'markers': [(field, label)], 'blockers': [text], 'old_mr_no',
+    'old_bill_pass_no'}. The reset may run only with markers and no blockers.
+    """
+    status = _int_or_none(root.get("status_id"))
+    blockers = []
+    if _int_or_none(root.get("transfer_mode")) not in (None, 0) or _present(root.get("src_jute_mr_id")):
+        blockers.append("This MR is a transfer step or marked stock, not a gate-entry lorry.")
+    elif status != NEW_CHAIN_ROOT_STATUS:
+        if is_chain_finalized(status, root.get("branch_mr_no"), has_chain):
+            blockers.append("The chain is finalized: use 'Un-finalize' on its last step instead.")
+        elif status == FINALIZED_ROOT_STATUS:
+            blockers.append("The MR is Approved in VoWERP. Reopen it there and set it to Pending "
+                            "(VoWERP's Reopen reverses the bill pass and the accounting voucher).")
+        else:
+            blockers.append(f"Only a Pending (Transfer) MR can be reset (status "
+                            f"'{ROOT_STATUS_LABELS.get(status, status)}').")
+    if live_vouchers:
+        blockers.append("Posted to accounting (voucher " + ", ".join(str(v) for v in live_vouchers)
+                        + "). Reopen the MR in VoWERP so accounting reverses it; this app "
+                        "never touches vouchers.")
+    markers = leftover_markers(root)
+    markers += [("final_po", f"Final transfer PO {no} left from an earlier finalize")
+                for no in final_pos]
+    return {"markers": markers, "blockers": blockers,
+            "old_mr_no": _int_or_none(root.get("branch_mr_no")),
+            "old_bill_pass_no": _int_or_none(root.get("bill_pass_no"))}
+
+
+# ---------------------------------------------------------------------------
 # Shared rounding helpers (used by live display, chain recalc, and posting)
 # ---------------------------------------------------------------------------
+
+def mr_date_problem(mr_date, latest_date=None, latest_no=None, today=None):
+    """Why `mr_date` may not be used for a new MR number, or None when it may.
+
+    Owner rule 2026-11-17: within one branch and financial year the MR number
+    order follows the MR date order, so a new MR may not be dated before the
+    latest MR already numbered there (the same day is fine). A date after
+    today is refused too: one future-dated MR would freeze the branch.
+    `latest_date` / `latest_no`: the newest numbered MR of that branch in
+    mr_date's financial year (None when there is none yet).
+    """
+    if today is not None and mr_date > today:
+        return (f"The date {mr_date:%d-%m-%Y} is after today. An MR dated in the future "
+                "would block every MR of this branch until that day.")
+    if latest_date is not None and mr_date < latest_date:
+        no = f" (MR no. {latest_no})" if latest_no else ""
+        return (f"The date {mr_date:%d-%m-%Y} is before the latest MR already made at this "
+                f"branch, {latest_date:%d-%m-%Y}{no}. The earliest date allowed is "
+                f"{latest_date:%d-%m-%Y}.")
+    return None
+
+
+def as_date(value):
+    """A date from what a page or a query hands over (date, datetime,
+    pandas Timestamp, 'YYYY-MM-DD...' text); None for nothing / NaT."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    if pd.isna(value):
+        return None
+    if hasattr(value, "date") and callable(value.date):
+        return value.date()
+    return value
+
+
+def received_date_problem(mr_date, came_from_date, what: str = "the step it came from"):
+    """Owner rule 2026-11-17: an MR in a chain is never dated before where
+    the lorry came from -- the previous transfer, or the gate entry for the
+    first one. None when the date is fine."""
+    came_from_date = as_date(came_from_date)
+    if came_from_date is not None and mr_date < came_from_date:
+        return (f"The date {mr_date:%d-%m-%Y} is before {what} ({came_from_date:%d-%m-%Y}). "
+                f"Use {came_from_date:%d-%m-%Y} or later.")
+    return None
+
+
+def default_step_date(earlier_steps, gate_entry_date, today=None):
+    """The date a new step starts with: the previous transfer's date, else the
+    lorry's gate entry date (owner rule 2026-11-17 -- it used to be today)."""
+    for step in reversed(list(earlier_steps or [])):
+        found = as_date(step.get("mr_date"))
+        if found is not None:
+            return found
+    return as_date(gate_entry_date) or today or date.today()
+
+
+def edit_date_problem(new_date, old_date, lower_date=None, higher_date=None, today=None):
+    """Why a SAVED MR may not be re-dated to `new_date`: (message, out_of_order).
+
+    (None, False) when it may. out_of_order=True marks the one refusal an
+    admin may overrule: the date leaves the window set by the neighbouring MR
+    numbers of the branch (`lower_date` = latest date among lower numbers,
+    `higher_date` = earliest among higher ones). The other two are final: a
+    date in another month is another challan / number series, and a date
+    after today would block the branch.
+    """
+    if (new_date.year, new_date.month) != (old_date.year, old_date.month):
+        return (f"The date can only move within {old_date:%B %Y}: the challan number carries "
+                "the month and every number series the year. For another month, delete the "
+                "step and save it again.", False)
+    if today is not None and new_date > today:
+        return (f"The date {new_date:%d-%m-%Y} is after today.", False)
+    if lower_date is not None and new_date < lower_date:
+        return (f"The date {new_date:%d-%m-%Y} is before an earlier MR number of this branch "
+                f"({lower_date:%d-%m-%Y}). To keep the date order, use {lower_date:%d-%m-%Y} "
+                "or later.", True)
+    if higher_date is not None and new_date > higher_date:
+        return (f"The date {new_date:%d-%m-%Y} is after a later MR number of this branch "
+                f"({higher_date:%d-%m-%Y}). To keep the date order, use {higher_date:%d-%m-%Y} "
+                "or earlier.", True)
+    return None, False
+
 
 def _cascade_rate(original_rate: float, steps: list, up_to_index: int) -> float:
     """Round-then-cascade: round at kg level (2 decimals) at each step boundary.
