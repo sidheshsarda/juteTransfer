@@ -16,7 +16,8 @@ from . import access, audit, freed, po_ops
 from .database import DatabaseConnection, delete_by_ids, named_locks, select_ids
 from .jute_mr_chain_helpers import (
     _calculate_line_item_amount, _reconstruct_chain, hop_rate,
-    is_root_eligible_for_new_chain, mr_date_problem, received_date_problem, step_multiplier,
+    fresh_entry_plan, is_chain_finalized, is_root_eligible_for_new_chain, mr_date_problem,
+    received_date_problem, step_multiplier,
 )
 from .lot_helpers import production_rate
 from .queries import get_source_mr_full, _get_financial_year_bounds
@@ -1992,6 +1993,14 @@ def save_transfer_step(
                     f"Root MR {root_mr_id} is not Pending (13) in the ERP; "
                     f"cannot start a new transfer chain (status={root_status})"
                 )
+            # TKT-000439: an MR No. left by an ERP approve -> reopen. A chain
+            # started on it could never continue (every later step reads the
+            # number as 'finalized'): reset it as a fresh entry first.
+            if root_branch_mr_no is not None:
+                raise ValueError(
+                    f"MR {root_mr_id} still carries MR No. {root_branch_mr_no} from an earlier "
+                    "approval; use 'Reset as fresh entry' on the chain page first"
+                )
             if conn.execute(
                 text("SELECT 1 FROM jute_mr WHERE src_jute_mr_id = :root "
                      "AND transfer_mode = 0 LIMIT 1"),
@@ -2021,6 +2030,11 @@ def save_transfer_step(
             # tab or a double save would otherwise add a hop after the
             # finalize, or a second hop to the same seller.
             if root_branch_mr_no is not None:
+                if int(root_status or 0) != 3:
+                    raise ValueError(
+                        f"MR {root_mr_id} still carries MR No. {root_branch_mr_no} from an "
+                        "earlier approval; use 'Reset as fresh entry' on the chain page first"
+                    )
                 raise ValueError(
                     f"Root MR {root_mr_id} is already finalized; refresh the page"
                 )
@@ -2370,7 +2384,11 @@ def delete_chain_from_step(root_mr_id: int, from_mr_id: int, updated_by: int) ->
 
         ordered = _reconstruct_chain(chain_mrs, root_co_id)
 
-        was_complete = root_mr.get("branch_mr_no") is not None
+        # Finalized = Approved + MR No. + hops (is_chain_finalized). A Pending
+        # root with a leftover ERP MR No. is NOT finalized: reverting it would
+        # re-price its lines from step 1's (marked-up) rates.
+        was_complete = is_chain_finalized(root_mr.get("status_id"),
+                                          root_mr.get("branch_mr_no"), True)
 
         # Snapshot Step 1 BEFORE any deletes (Step 1 = first transferred MR).
         step1_source_mr = None
@@ -2425,6 +2443,121 @@ def delete_chain_from_step(root_mr_id: int, from_mr_id: int, updated_by: int) ->
                 {"uid": updated_by, "id": root_mr_id},
             )
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Reset a Pending root as a fresh entry (TKT-000439, 2026-12-13)
+# ---------------------------------------------------------------------------
+
+def _live_bill_vouchers(conn, mr_id: int) -> list:
+    """Voucher numbers of the MR's live accounting posting (JUTE_BILLPASS,
+    approved, not reversed). VoWERP's Reopen reverses it; this app never
+    touches vouchers, so a live one blocks the reset."""
+    rows = conn.execute(text("""
+        SELECT acc_voucher_id, voucher_no FROM acc_voucher
+        WHERE source_doc_type = 'JUTE_BILLPASS' AND source_doc_id = :id
+          AND status_id = 3 AND COALESCE(is_reversed, 0) = 0 AND COALESCE(active, 1) = 1
+        ORDER BY acc_voucher_id
+    """), {"id": int(mr_id)}).fetchall()
+    return [r[1] or f"#{r[0]}" for r in rows]
+
+
+def _fresh_entry_facts(conn, root_mr_id: int, lock: bool = False):
+    """(root row, plan) on the caller's connection; (None, None) when the MR
+    does not exist."""
+    root = conn.execute(text(
+        "SELECT jute_mr_id, branch_id, status_id, transfer_mode, src_jute_mr_id, branch_mr_no, "
+        "jute_mr_date, bill_pass_no, bill_pass_date, bill_pass_complete, tds_amount "
+        "FROM jute_mr WHERE jute_mr_id = :id" + (" FOR UPDATE" if lock else "")),
+        {"id": int(root_mr_id)}).fetchone()
+    if not root:
+        return None, None
+    root = dict(root._mapping)
+    has_chain = conn.execute(text(
+        "SELECT 1 FROM jute_mr WHERE src_jute_mr_id = :id AND transfer_mode = 0 LIMIT 1"),
+        {"id": int(root_mr_id)}).fetchone() is not None
+    final_pos = []
+    for po_id in po_ops.find_final_po_ids(conn, root_mr_id):
+        po_no = conn.execute(text("SELECT po_no FROM jute_po WHERE jute_po_id = :id"),
+                             {"id": po_id}).scalar()
+        final_pos.append(f"no. {po_no} (id {po_id})")
+    plan = fresh_entry_plan(root, has_chain=has_chain,
+                            live_vouchers=_live_bill_vouchers(conn, root_mr_id),
+                            final_pos=final_pos)
+    plan["has_chain"] = has_chain
+    return root, plan
+
+
+def plan_fresh_entry_reset(root_mr_id: int) -> Optional[dict]:
+    """What 'Reset as fresh entry' would clear on this root and what stops it
+    (jute_mr_chain_helpers.fresh_entry_plan) -- read only, for the page's
+    confirmation. None when the MR does not exist."""
+    with DatabaseConnection.get_connection() as conn:
+        _, plan = _fresh_entry_facts(conn, root_mr_id)
+    return plan
+
+
+def reset_root_as_fresh(root_mr_id: int, updated_by: int, reason: str,
+                        expected_markers: Optional[list] = None) -> dict:
+    """Clear what an earlier ERP approval (or a finalize) left on a Pending
+    (13) root, so it starts a chain like a fresh lorry: MR No., bill pass
+    no. / date / complete flag, a non-zero 194Q TDS (money recomputed the
+    ERP's Pending way, TDS 0) and a leftover Final transfer PO. The lorry's
+    lines, party, dates, supplier invoice fields and chain hops are kept.
+
+    Admins only, reason required. One transaction with the root locked; the
+    old MR No. / bill pass no. go to jt_freed_no (a later finalize whose date
+    fits takes them back, as after an un-finalize) and the whole change --
+    old values included -- to jt_change_log; refused when it cannot be
+    logged. `expected_markers` (the field list the user confirmed) must still
+    match, otherwise nothing is written.
+
+    Returns {'old_mr_no', 'old_bill_pass_no', 'cleared': [labels],
+    'deleted_pos': [printed PO numbers]}.
+    """
+    access.require_admin(updated_by)
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("Give a reason for the reset")
+    with DatabaseConnection.get_transaction() as conn:
+        root, plan = _fresh_entry_facts(conn, root_mr_id, lock=True)
+        if root is None:
+            raise ValueError(f"MR {root_mr_id} not found")
+        if plan["blockers"]:
+            raise ValueError(" ".join(plan["blockers"]))
+        if not plan["markers"]:
+            raise ValueError(f"MR {root_mr_id} has nothing left to reset; refresh the page")
+        fields = [f for f, _ in plan["markers"]]
+        if expected_markers is not None and sorted(expected_markers) != sorted(fields):
+            raise ValueError(f"MR {root_mr_id} has changed since the page was loaded; refresh "
+                             "the page and confirm again")
+
+        _free_mr_numbers(conn, root_mr_id, updated_by, series=("mr", "billpass"))
+        deleted = po_ops.delete_final_po(conn, root_mr_id) if "final_po" in fields else []
+        conn.execute(text("""
+            UPDATE jute_mr SET
+                branch_mr_no = NULL,
+                bill_pass_no = NULL,
+                bill_pass_date = NULL,
+                bill_pass_complete = CASE WHEN bill_pass_complete = 1 THEN 0
+                                          ELSE bill_pass_complete END,
+                updated_by = :uid,
+                updated_date_time = NOW()
+            WHERE jute_mr_id = :id
+        """), {"uid": updated_by, "id": int(root_mr_id)})
+        if "tds_amount" in fields:
+            _erp_recompute_money(conn, root_mr_id, tds_amount=0.0)
+        old = {k: root.get(k) for k in ("branch_mr_no", "bill_pass_no", "bill_pass_date",
+                                        "bill_pass_complete", "tds_amount", "status_id")}
+        audit.log(conn, audit.ACTION_RESET_FRESH, jute_mr_id=int(root_mr_id),
+                  branch_id=root.get("branch_id"),
+                  detail={"old": old, "cleared": [label for _, label in plan["markers"]],
+                          "deleted_pos": [p["po_no_formatted"] for p in deleted],
+                          "has_chain": plan["has_chain"]},
+                  reason=reason, user_id=updated_by)
+    return {"old_mr_no": plan["old_mr_no"], "old_bill_pass_no": plan["old_bill_pass_no"],
+            "cleared": [label for _, label in plan["markers"]],
+            "deleted_pos": [p["po_no_formatted"] for p in deleted]}
 
 
 # ---------------------------------------------------------------------------

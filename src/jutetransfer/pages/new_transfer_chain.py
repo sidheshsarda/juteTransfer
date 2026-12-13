@@ -20,6 +20,7 @@ from ..queries import (
     get_transfer_chain,
     get_warehouses_by_branch,
     get_invoice_details_by_mr_id,
+    get_last_fresh_reset,
 )
 from ..jute_mr_chain_helpers import (
     _group_by_mr,
@@ -30,10 +31,13 @@ from ..jute_mr_chain_helpers import (
     _calculate_line_item_amount,
     _stored_amount,
     is_root_eligible_for_new_chain,
+    is_chain_finalized,
+    leftover_markers,
     default_step_date,
 )
 from ..transfer import (save_transfer_step, delete_chain_from_step, TransferStep,
-                        MrDateOrderError, ChainDateError)
+                        MrDateOrderError, ChainDateError, plan_fresh_entry_reset,
+                        reset_root_as_fresh)
 from ..auth import is_admin
 from ..edit_ops import edit_chain_step
 
@@ -82,6 +86,8 @@ def _drop_chain_state(filter_key: str, mr_id: int, keep_selection: bool = True) 
         f"chains_map_{filter_key}",
         f"step_line_items_{filter_key}_{mr_id}",
         f"orig_po_{filter_key}",
+        f"reset_plan_{filter_key}",
+        f"reset_note_{filter_key}",
     ]
     if not keep_selection:
         keys.append(f"selected_row_{filter_key}")
@@ -500,7 +506,8 @@ def _render_mr_table(filter_key):
             # filling in looks the same after the reload as before it.
             data = (f"raw_df_{filter_key}", f"source_df_{filter_key}",
                     f"line_items_{filter_key}", f"transfers_{filter_key}",
-                    f"chains_map_{filter_key}", f"orig_po_{filter_key}")
+                    f"chains_map_{filter_key}", f"orig_po_{filter_key}",
+                    f"reset_plan_{filter_key}", f"reset_note_{filter_key}")
             for key in [k for k in st.session_state if isinstance(k, str)
                         and (k in data or k.startswith(f"step_line_items_{filter_key}_"))]:
                 st.session_state.pop(key, None)
@@ -652,18 +659,24 @@ def _render_chain_editor(filter_key):
 
     transfers = st.session_state[transfers_key]
 
-    # Detect finalization (chain completed back to origin). When finalized, the
-    # return-to-origin step is the in-place updated source MR — there is no
-    # separate jute_mr row for it, so we synthesize one. Always initialize this
-    # so downstream code can rely on it.
-    # NOTE: `branch_mr_no` is an Integer column; pandas surfaces DB NULL as
-    # float('nan'), and bool(NaN) is True in Python — hence the pd.notna guard.
-    _raw_ejm = row.get("EJM MR No.")
-    is_finalized = pd.notna(_raw_ejm) and bool(_raw_ejm)
-
     # The saved chain as the database holds it (the month was just read).
     chain_data = chains_map.get(mr_id)
+    has_chain = chain_data is not None and not chain_data.empty
     step_line_items_key = f"step_line_items_{filter_key}_{mr_id}"
+
+    # Detect finalization (chain completed back to origin). When finalized, the
+    # return-to-origin step is the in-place updated source MR — there is no
+    # separate jute_mr row for it, so we synthesize one. Finalized = Approved
+    # + MR No. + hops (is_chain_finalized; NaN-safe). An MR No. alone is not
+    # enough: VoWERP's Reopen keeps it, and a lorry approved by mistake,
+    # reopened and set to Pending used to vanish from chain creation here
+    # (TKT-000439) -- it now gets the 'Reset as fresh entry' panel instead.
+    is_finalized = is_chain_finalized(row.get("status_id_raw"), row.get("EJM MR No."), has_chain)
+    root_markers = leftover_markers(_root_marker_fields(row))
+    if root_markers:
+        _render_fresh_reset_panel(filter_key, mr_id, row, has_chain)
+        if not has_chain:
+            return          # no chain can start until the reset
 
     # A chain kept from an earlier run (typed steps included) is only reused
     # while the database still shows the same saved steps; otherwise it is
@@ -818,7 +831,9 @@ def _render_chain_editor(filter_key):
 
         # Add blank step for new entry — but NOT when the chain is finalized
         # (the synthetic return-to-origin step is the terminal state).
-        if not is_finalized:
+        # Nor while the root carries a leftover MR No.: no step can be saved
+        # until it is reset (the panel above says so).
+        if not is_finalized and not root_markers:
             new_step = _empty_transfer_step()
             new_step["mr_date"] = _new_step_date(transfers[mr_id], row)
             transfers[mr_id].append(new_step)
@@ -864,6 +879,7 @@ def _render_chain_editor(filter_key):
         st.write("**Original PO:** could not be read just now — it is read again on the next tap")
     else:
         st.write("**Original PO:** none in the ERP")
+    _render_reset_note(filter_key, mr_id)
 
     # Render all steps
     for i, step in enumerate(steps):
@@ -894,6 +910,115 @@ def _render_chain_editor(filter_key):
             base_step_index=base_step_index,
             root_line_items=li_data,
         )
+
+
+def _root_marker_fields(row) -> dict:
+    """The overview row's root fields under their jute_mr names, for
+    jute_mr_chain_helpers.leftover_markers."""
+    return {"status_id": row.get("status_id_raw"), "branch_mr_no": row.get("EJM MR No."),
+            "bill_pass_no": row.get("mr_bill_pass_no"),
+            "bill_pass_complete": row.get("mr_bill_pass_complete"),
+            "tds_amount": row.get("mr_tds_amount")}
+
+
+def _render_reset_note(filter_key, mr_id) -> None:
+    """After a 'Reset as fresh entry': which MR No. the lorry had, so staff
+    can put it back after finalize if they want (read once per lorry)."""
+    cache = st.session_state.setdefault(f"reset_note_{filter_key}", {})
+    if mr_id not in cache:
+        try:
+            cache[mr_id] = get_last_fresh_reset(mr_id)
+        except Exception:
+            _log.exception("Reading the reset note of MR %s failed", mr_id)
+            cache[mr_id] = None
+    note = cache.get(mr_id)
+    if not note:
+        return
+    old = (note.get("detail") or {}).get("old") or {}
+    when = note.get("created_date_time")
+    when = when.strftime("%d-%m-%Y") if hasattr(when, "strftime") else str(when or "")[:10]
+    parts = []
+    if old.get("branch_mr_no") is not None:
+        parts.append(f"MR No. {old['branch_mr_no']}")
+    if old.get("bill_pass_no") is not None:
+        parts.append(f"bill pass no. {old['bill_pass_no']}")
+    st.caption(f"Reset as fresh entry on {when}: earlier {' and '.join(parts) or 'markers'} "
+               f"cleared (reason: {note.get('reason') or '—'}). If wanted, restore the old MR No. "
+               "after the chain is finalized (finalize re-uses it by itself when the date fits).")
+
+
+def _render_fresh_reset_panel(filter_key, mr_id, row, has_chain) -> None:
+    """A Pending lorry that still carries an earlier approval's MR No. / bill
+    pass (VoWERP approve -> Reopen -> Pending): list what makes it look
+    transferred and, for an admin, the confirmed 'Reset as fresh entry'."""
+    if not has_chain:
+        st.divider()
+        st.subheader(f"Transfer Chain — {row.get('Jute Gate Entry No', 'N/A')} "
+                     f"({row.get('Jute Supplier', 'N/A')})")
+    plans = st.session_state.setdefault(f"reset_plan_{filter_key}", {})
+    if mr_id not in plans:
+        try:
+            plans[mr_id] = plan_fresh_entry_reset(mr_id)
+        except Exception:
+            _log.exception("Reading the reset plan of MR %s failed", mr_id)
+            st.error("Could not read this lorry's state just now — tap Reload to try again.")
+            return
+    plan = plans.get(mr_id)
+    if not plan:
+        return
+    markers, blockers = plan["markers"], plan["blockers"]
+    if not markers and not blockers:
+        return
+    st.warning(
+        "This lorry is Pending (Transfer) but still carries what an earlier approval left on "
+        "it, so it looks already transferred and "
+        + ("its chain cannot continue" if has_chain else "no chain can start")
+        + ":\n" + "".join(f"\n- {label}" for _, label in markers))
+    for text_ in blockers:
+        st.error(text_)
+    if blockers or not markers:
+        return
+    if not is_admin():
+        st.info("A transfer admin can reset it as a fresh entry.")
+        return
+    old_no = plan.get("old_mr_no")
+    keep = (f" The old MR No. {old_no} is kept in the change log and shown on this lorry, so "
+            "it can be restored after finalize." if old_no is not None else "")
+    st.text_input("Reason for the reset", key=f"reset_why_{mr_id}",
+                  placeholder="e.g. approved by mistake in VoWERP, reopened for transfer")
+    confirm = st.checkbox(
+        "Yes, clear the markers listed above so the lorry starts as a fresh entry "
+        "(lines, party, dates and supplier invoice stay)." + keep,
+        key=f"reset_ok_{mr_id}")
+    reason = st.session_state.get(f"reset_why_{mr_id}") or ""
+    if st.button("Reset as fresh entry", key=f"reset_btn_{mr_id}", type="primary",
+                 disabled=not (confirm and reason.strip())):
+        try:
+            summary = reset_root_as_fresh(
+                mr_id, st.session_state.get("user_id", 1), reason,
+                expected_markers=[field for field, _ in markers])
+        except ValueError as e:
+            plans.pop(mr_id, None)          # read again on the next run
+            st.error(str(e))
+            return
+        except Exception:
+            _log.exception("Reset as fresh entry of MR %s failed", mr_id)
+            st.error("The reset failed and nothing was changed — try again, or tap Reload.")
+            return
+        message = "Reset as fresh entry — " + "; ".join(summary["cleared"]) + " cleared"
+        if summary.get("deleted_pos"):
+            message += "; transfer PO " + ", ".join(summary["deleted_pos"]) + " removed"
+        message += "."
+        if summary.get("old_mr_no") is not None:
+            message += (f" Note the old MR No. {summary['old_mr_no']} to restore it after "
+                        "finalize if wanted.")
+        _flash("success", message)
+        _drop_chain_state(filter_key, mr_id)
+        for key in (f"reset_plan_{filter_key}", f"reset_note_{filter_key}",
+                    f"reset_why_{mr_id}", f"reset_ok_{mr_id}"):
+            st.session_state.pop(key, None)
+        _clear_tracker_cache()
+        st.rerun()
 
 
 # TODO: Extract to jute_mr_page_helpers.py (shared with jute_mr.py)
