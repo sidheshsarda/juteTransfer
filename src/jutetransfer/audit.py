@@ -10,6 +10,8 @@ from typing import Optional
 from sqlalchemy import text
 
 ACTION_DATE_OVERRIDE = "mr-date-override"
+# A Pending root cleared of an earlier approval's MR No. / bill pass (TKT-000439)
+ACTION_RESET_FRESH = "reset-fresh-entry"
 
 DDL = """
 CREATE TABLE IF NOT EXISTS jt_change_log (

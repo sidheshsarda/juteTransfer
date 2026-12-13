@@ -56,7 +56,7 @@ from .transfer import (
     _ensure_company_as_party,
     _ensure_item,
     _erp_money,
-    _format_document_no,
+    _format_sales_invoice_no,
     _free_mr_numbers,
     _get_next_challan_no,
     _get_next_gate_entry_no,
@@ -263,8 +263,8 @@ def _create_marked_sales_invoice(conn, child_mr_id: int, src_mr_id: int,
     invoice_no = _get_next_invoice_no(conn, src_branch_id, mr_date)
     challan_no = _get_next_challan_no(conn, src_branch_id, mr_date)
     co_prefix, branch_prefix = _get_seller_prefixes(conn, src_branch_id)
-    invoice_no_formatted = _format_document_no(
-        invoice_no, co_prefix, branch_prefix, mr_date, document_type="SI",
+    invoice_no_formatted = _format_sales_invoice_no(
+        invoice_no, co_prefix, branch_prefix, mr_date,
     )
 
     src = dict(conn.execute(text("""
