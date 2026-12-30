@@ -404,6 +404,63 @@ def supplier_bills(keyed_rows, on_account_keyed, skey) -> pd.DataFrame:
     return pd.DataFrame(out, columns=BILL_COLUMNS)
 
 
+ON_ACCOUNT_COLUMNS = ["Company", "Supplier", "Voucher No", "Date", "Pay Mode", "Paid",
+                      "Set Against Bills", "On Account", "On hold"]
+
+
+def supplier_on_account(on_account_keyed, skey) -> pd.DataFrame:
+    """The supplier's on-account payments (paid, not against a bill), one row
+    per payment, oldest first. 'On Account' is what is still not set against
+    any bill; 'Paid' is the on-account part of the voucher as it was paid
+    (the same figure when the query does not give it)."""
+    oas = [o for o in _records(on_account_keyed) if o.get("skey") == skey]
+    out = []
+    for o in oas:
+        left = round(_f(o.get("amount")), 2)
+        if left <= EPS:
+            continue
+        paid = o.get("paid_amount")
+        paid = left if _isnull(paid) else max(round(_f(paid), 2), left)
+        out.append({
+            "Company": _s(o.get("co_prefix")),
+            "Supplier": _s(o.get("supplier")),
+            "Voucher No": _s(o.get("voucher_no")),
+            "Date": _d(o.get("voucher_date")) or _d(o.get("bill_date")),
+            "Pay Mode": _s(o.get("pay_mode")),
+            "Paid": paid,
+            "Set Against Bills": round(paid - left, 2),
+            "On Account": left,
+            "On hold": "Yes" if _held(o) else "",
+        })
+    out.sort(key=lambda r: (r["Company"], r["Date"] is not None, r["Date"] or date.min))
+    return pd.DataFrame(out, columns=ON_ACCOUNT_COLUMNS)
+
+
+GATE_BLANK = "(no gate entry)"
+
+
+def gate_label(value) -> str:
+    """A bill's gate entry company as the filter shows it: opening bills that
+    name no MR have none."""
+    return _s(value) or GATE_BLANK
+
+
+def gate_options(bills) -> list:
+    if bills is None or bills.empty:
+        return []
+    labels = {gate_label(v) for v in bills["Gate Entry Co"]}
+    return sorted(labels - {GATE_BLANK}) + ([GATE_BLANK] if GATE_BLANK in labels else [])
+
+
+def filter_gate(bills, picked) -> pd.DataFrame:
+    """Bills whose gate entry company is one of those picked; nothing picked =
+    every bill."""
+    picked = set(picked or [])
+    if not picked or bills is None or bills.empty:
+        return bills
+    return bills[[gate_label(v) in picked for v in bills["Gate Entry Co"]]]
+
+
 # ---- others -> supplier -------------------------------------------------------
 SUGGEST_COLUMNS = ["party_id", "Party", "Companies", "Bills", "Unpaid Bills", "Pending",
                    "Sheet Names", "Suggested", "suggested_id", "Basis", "Confirmed"]

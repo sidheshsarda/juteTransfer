@@ -274,6 +274,49 @@ def test_supplier_bills_fifo_column():
     assert S.supplier_bills(k, oa, "nope").empty
 
 
+def test_supplier_on_account_lists_each_payment():
+    k = S.add_supplier_key(frame(row(1, sid=3, pending=100), row(2, sid=3, pending=50, hold=True)),
+                           {3: "A"}, {})
+    raw = pd.DataFrame([
+        dict(co_id=67, co_prefix="AVPL", party_id=2, supplier="P Two", amount=40.0,
+             bill_date=D(2026, 9, 5), paid_amount=100.0, voucher_no="PAY-2",
+             voucher_date=D(2026, 9, 4), pay_mode="RTGS"),
+        dict(co_id=65, co_prefix="ACPL", party_id=1, supplier="P One", amount=30.0,
+             bill_date=D(2026, 9, 1), paid_amount=NAN, voucher_no="PAY-1",
+             voucher_date=None, pay_mode=None),
+        dict(co_id=65, co_prefix="ACPL", party_id=1, supplier="P One", amount=0.0,
+             bill_date=D(2026, 9, 2), paid_amount=10.0, voucher_no="PAY-0",
+             voucher_date=D(2026, 9, 2), pay_mode="NEFT"),
+    ])
+    oa = S.assign_on_account(raw, k, {3: "A"}, {}, holds={(67, 2): "stop"})
+    a = S.supplier_on_account(oa, "S3")
+    assert list(a.columns) == S.ON_ACCOUNT_COLUMNS
+    assert list(a["Voucher No"]) == ["PAY-1", "PAY-2"]          # by company, nothing left = dropped
+    assert list(a["Paid"]) == [30, 100] and list(a["On Account"]) == [30, 40]
+    assert list(a["Set Against Bills"]) == [0, 60]
+    assert list(a["Date"]) == [D(2026, 9, 1), D(2026, 9, 4)]    # voucher date, else the ref's
+    assert list(a["On hold"]) == ["", "Yes"]
+    assert S.supplier_on_account(oa, "nope").empty
+    # the old six-column frame still works
+    old = S.assign_on_account(oa_frame((65, "ACPL", 1, "S", 25.0, D(2026, 9, 1))), k, {3: "A"}, {})
+    assert S.supplier_on_account(old, "S3")["On Account"].tolist() == [25]
+    assert S.supplier_on_account(None, "S3").empty
+
+
+def test_gate_entry_filter_takes_several_companies():
+    rows = [row(1, sid=3, pending=100, **{"MR No": "a", "Gate Entry Co": "EJM"}),
+            row(1, sid=3, pending=100, **{"MR No": "b", "Gate Entry Co": "NJM"}),
+            row(1, sid=3, pending=100, **{"MR No": "c", "Gate Entry Co": "LCPL"}),
+            row(1, sid=3, pending=100, **{"MR No": "d", "Gate Entry Co": ""})]
+    k = S.add_supplier_key(frame(*rows), {3: "A"}, {})
+    b = S.supplier_bills(k, None, "S3")
+    assert S.gate_options(b) == ["EJM", "LCPL", "NJM", S.GATE_BLANK]
+    assert len(S.filter_gate(b, [])) == 4 and len(S.filter_gate(b, None)) == 4
+    assert sorted(S.filter_gate(b, ["EJM", "NJM"])["MR No"]) == ["a", "b"]
+    assert list(S.filter_gate(b, [S.GATE_BLANK])["MR No"]) == ["d"]
+    assert S.gate_options(S.supplier_bills(k, None, "nope")) == []
+
+
 # ---- suggestions ----------------------------------------------------------------------------------------
 def test_suggest_party_suppliers():
     rows = ([row(10, sheet="kishan k", pending=500, supplier="Kishan Co")] * 3

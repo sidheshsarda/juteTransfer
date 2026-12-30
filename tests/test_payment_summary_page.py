@@ -19,6 +19,11 @@ def extra_mrs(mr):
     if EXTRA["on"]:
         yield mr(4, 504, "P Three", 1, D(2026, 7, 12), 30000.0, 30000.0)
         yield mr(5, 505, "P Five", 1, D(2026, 7, 13), 10000.0, 10000.0)
+    if OA["on"]:
+        yield dict(mr(6, 502, "P Two", 3, D(2026, 6, 20), 70000.0, 70000.0), gate_co="NJM")
+
+
+OA = {"on": False}        # an on-account payment + a second mill for supplier 3
 
 
 def make_data():
@@ -43,8 +48,12 @@ def make_data():
 def make_extras(map_ready=True):
     return {
         "master": pd.DataFrame({"supplier_id": list(MASTER), "supplier_name": list(MASTER.values())}),
-        "on_account": pd.DataFrame(columns=["co_id", "co_prefix", "party_id", "supplier",
-                                            "amount", "bill_date"]),
+        "on_account": pd.DataFrame(
+            [dict(co_id=65, co_prefix="ACPL", party_id=502, supplier="P Two", amount=50000.0,
+                  bill_date=D(2026, 8, 1), paid_amount=60000.0, voucher_no="PAY-00009",
+                  voucher_date=D(2026, 8, 1), pay_mode="RTGS")] if OA["on"] else [],
+            columns=["co_id", "co_prefix", "party_id", "supplier", "amount", "bill_date",
+                     "paid_amount", "voucher_no", "voucher_date", "pay_mode"]),
         "party_history": pd.DataFrame(columns=["party_id", "jute_supplier_id", "n"]),
         "party_map": {}, "map_ready": map_ready,
     }
@@ -145,3 +154,34 @@ def test_one_row_per_party_name_saves_every_party_record_of_it():
         assert at.session_state["_saved"] == ({503: 3, 504: 3}, 7)
     finally:
         EXTRA["on"] = False
+
+
+def test_bills_gate_entry_filter_and_on_account_shown_separately():
+    OA["on"] = True
+    try:
+        at = _run()
+        assert not at.error
+        gate = next(m for m in at.multiselect if m.key == "ps_bill_gate")
+        assert list(gate.options) == ["EJM", "NJM"] and gate.value == []
+        assert _metric(at, "Pending on these bills") == "₹270,000"
+        assert _metric(at, "Paid on account") == "₹50,000"
+        assert _metric(at, "Net payable") == "₹220,000"
+        assert any("Paid on account (not against a bill)" in m.value for m in at.markdown)
+        gate.select("NJM")
+        at.run()
+        assert not at.exception, at.exception
+        assert _metric(at, "Pending on these bills") == "₹70,000"
+        assert _metric(at, "Paid on account") == "₹50,000"       # not tied to a mill
+        gate = next(m for m in at.multiselect if m.key == "ps_bill_gate")
+        gate.select("EJM")
+        at.run()
+        assert not at.exception, at.exception
+        assert _metric(at, "Pending on these bills") == "₹270,000"
+    finally:
+        OA["on"] = False
+
+
+def test_no_on_account_section_without_on_account_payments():
+    at = _run()
+    assert _metric(at, "Paid on account") == "₹0"
+    assert not any("not against a bill" in m.value for m in at.markdown)
