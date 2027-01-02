@@ -140,7 +140,8 @@ def load_bills(date_from: date, date_to: date) -> dict:
 _MASTER_SQL = "SELECT supplier_id, supplier_name FROM jute_supplier_mst"
 _ON_ACCOUNT_SQL = """
     SELECT br.co_id, c.co_prefix, br.party_id, pm.supp_name AS supplier,
-           br.pending_amount AS amount, br.bill_date
+           br.pending_amount AS amount, br.bill_date,
+           br.amount AS paid_amount, v.voucher_no, v.voucher_date, v.pay_mode
     FROM acc_voucher v
     JOIN acc_bill_ref br ON br.acc_voucher_id = v.acc_voucher_id
                         AND br.ref_type = 'ON_ACCOUNT' AND COALESCE(br.active, 1) = 1
@@ -157,7 +158,8 @@ _PARTY_HISTORY_SQL = """
 """
 _EXTRA_COLUMNS = {
     "master": ["supplier_id", "supplier_name"],
-    "on_account": ["co_id", "co_prefix", "party_id", "supplier", "amount", "bill_date"],
+    "on_account": ["co_id", "co_prefix", "party_id", "supplier", "amount", "bill_date",
+                   "paid_amount", "voucher_no", "voucher_date", "pay_mode"],
     "party_history": ["party_id", "jute_supplier_id", "n"],
 }
 

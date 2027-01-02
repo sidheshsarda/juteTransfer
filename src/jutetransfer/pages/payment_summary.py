@@ -112,13 +112,22 @@ BILL_CFG = {
 }
 
 
+ON_ACCOUNT_CFG = {
+    "Date": _date_cfg(),
+    "Paid": _num_cfg("The on-account part of the payment, as it was paid"),
+    "Set Against Bills": _num_cfg("What accounts has since set against bills"),
+    "On Account": _num_cfg("Still not set against any bill"),
+}
+
+
 def _csv(df: pd.DataFrame, name: str, key: str) -> None:
     st.download_button("Download CSV", df.to_csv(index=False).encode("utf-8"),
                        file_name=name, mime="text/csv", key=key)
 
 
 def _workbook(summary, keyed, oa, today) -> bytes:
-    """One Excel file: supplier dues, company-wise for every supplier, unpaid bills."""
+    """One Excel file: supplier dues, company-wise for every supplier, unpaid bills,
+    on-account payments."""
     comp = []
     for skey, name in zip(summary["skey"], summary["Jute Supplier"]):
         cs = S.company_summary(keyed, oa, skey, today)
@@ -131,6 +140,12 @@ def _workbook(summary, keyed, oa, today) -> bytes:
         b = b[b["Pending"] > EPS].copy()
         b.insert(0, "Jute Supplier", name)
         bill_frames.append(b)
+    oa_frames = []
+    for skey, name in zip(summary["skey"], summary["Jute Supplier"]):
+        a = S.supplier_on_account(oa, skey)
+        if not a.empty:
+            a.insert(0, "Jute Supplier", name)
+            oa_frames.append(a)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         summary.drop(columns=["skey"], errors="ignore").to_excel(
@@ -139,6 +154,8 @@ def _workbook(summary, keyed, oa, today) -> bytes:
             xw, sheet_name="Company-wise", index=False)
         (pd.concat(bill_frames) if bill_frames else pd.DataFrame()).to_excel(
             xw, sheet_name="Bills", index=False)
+        if oa_frames:
+            pd.concat(oa_frames).to_excel(xw, sheet_name="On account", index=False)
     return buf.getvalue()
 
 
@@ -203,23 +220,55 @@ def _tab_company(summary, keyed, oa, months_from, today) -> None:
 
     st.markdown("**Bills**")
     bills = S.supplier_bills(keyed, oa, skey)
-    companies = [ALL] + sorted(c for c in bills["Step 1 Co"].dropna().unique() if c)
+    on_acc = S.supplier_on_account(oa, skey)
+    companies = [ALL] + sorted({c for c in bills["Step 1 Co"].dropna().unique() if c}
+                               | {c for c in on_acc["Company"] if c})
+    gates = S.gate_options(bills)
     _choose("ps_bill_co", companies, ALL)
     _seed("ps_unpaid", True)
-    c1, c2 = st.columns([2, 1])
+    # a multiselect refuses a remembered pick that the new supplier does not have
+    st.session_state["ps_bill_gate"] = [g for g in st.session_state.get("ps_bill_gate", [])
+                                        if g in gates]
+    c1, c2, c3 = st.columns([2, 3, 1])
     with c1:
         co = st.selectbox("Company", options=companies, key="ps_bill_co")
     with c2:
+        picked_gates = st.multiselect(
+            "Gate entry company", options=gates, key="ps_bill_gate",
+            placeholder="All",
+            help="The mill where the lorry was unloaded. Pick one or more; nothing picked "
+                 "shows every bill.")
+    with c3:
         unpaid = st.checkbox("Unpaid only", key="ps_unpaid")
     if co != ALL:
         bills = bills[bills["Step 1 Co"] == co]
+        on_acc = on_acc[on_acc["Company"] == co]
+    bills = S.filter_gate(bills, picked_gates)
     if unpaid:
         bills = bills[bills["Pending"] > EPS]
+    pending = float(bills["Pending"].sum()) if not bills.empty else 0.0
+    advance = float(on_acc["On Account"].sum()) if not on_acc.empty else 0.0
+    k = st.columns(3)
+    k[0].metric("Pending on these bills", _money(pending))
+    k[1].metric("Paid on account", _money(advance),
+                help="Paid to the supplier without naming a bill; listed below the bills.")
+    k[2].metric("Net payable", _money(pending - advance))
     if bills.empty:
         st.info("No bills for this filter.")
+    else:
+        st.dataframe(bills, hide_index=True, width="stretch", column_config=BILL_CFG)
+        _csv(bills, "jute_supplier_bills.csv", "ps_csv_bills")
+    if on_acc.empty:
         return
-    st.dataframe(bills, hide_index=True, width="stretch", column_config=BILL_CFG)
-    _csv(bills, "jute_supplier_bills.csv", "ps_csv_bills")
+    st.markdown("**Paid on account (not against a bill)**")
+    note = (f"{len(on_acc)} payment(s), {_money(advance)} not yet set against any bill. "
+            "These are not part of the bills above.")
+    if picked_gates:
+        note += (" A payment on account belongs to the buying company, not to a gate entry "
+                 "company, so the gate entry filter does not apply here.")
+    st.caption(note)
+    st.dataframe(on_acc, hide_index=True, width="stretch", column_config=ON_ACCOUNT_CFG)
+    _csv(on_acc, "jute_supplier_on_account.csv", "ps_csv_on_account")
 
 
 def _tab_others(rows, master, extras, user_id) -> None:
